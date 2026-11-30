@@ -83,6 +83,28 @@ pub fn load_secret() -> String {
     secret
 }
 
+/// Código da sala deste PC, se ele já transmitiu alguma vez (a identidade existe).
+pub fn own_code() -> Option<String> {
+    let dir = std::path::PathBuf::from(std::env::var("APPDATA").ok()?).join("GameStream");
+    let cert = std::fs::read(dir.join("host-cert.der")).ok()?;
+    let fp: [u8; 32] = Sha256::digest(&cert).into();
+    Some(code_from_fp(&fp))
+}
+
+/// Segredo da sala já salvo (sem criar um novo).
+pub fn saved_secret() -> Option<String> {
+    let p = std::path::PathBuf::from(std::env::var("APPDATA").ok()?).join("GameStream").join("room-secret");
+    let s = std::fs::read_to_string(p).ok()?.trim().to_string();
+    (s.len() >= 32).then_some(s)
+}
+
+/// "Chamar amigos": a interface pede, a conexão da sala envia.
+static CALL: AtomicBool = AtomicBool::new(false);
+
+pub fn call_friends() {
+    CALL.store(true, Ordering::Relaxed);
+}
+
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
@@ -146,9 +168,19 @@ fn run_host(url: &str, invite: &str, secret: &str, punch: &UnboundedSender<Vec<S
         MaybeTlsStream::Rustls(s) => s.get_ref().set_read_timeout(timeout)?,
         _ => {}
     }
-    let hello = serde_json::json!({ "type": "hello", "invite": invite, "secret": secret });
+    // O jogo/título vai junto: quem está "de olho" na sala já recebe o aviso com ele.
+    let mut act = crate::activity::current();
+    state::host(|h| h.activity = act.clone());
+    let hello = serde_json::json!({
+        "type": "hello",
+        "invite": invite,
+        "secret": secret,
+        "activity": crate::activity::Activity::to_json(&act),
+    });
     ws.send(Message::text(hello.to_string()))?;
     let mut last_ping = Instant::now();
+    let mut last_act = Instant::now();
+    CALL.store(false, Ordering::Relaxed);
     loop {
         if stop.load(Ordering::Relaxed) {
             let _ = ws.close(None);
@@ -158,6 +190,20 @@ fn run_host(url: &str, invite: &str, secret: &str, punch: &UnboundedSender<Vec<S
             // Respondido automaticamente pelo servidor, sem consumir cota.
             ws.send(Message::text("ping"))?;
             last_ping = Instant::now();
+        }
+        // Mudou de jogo (ou ligou o modo privacidade): atualiza o que os amigos veem.
+        if last_act.elapsed() > Duration::from_secs(10) {
+            last_act = Instant::now();
+            let a = crate::activity::current();
+            if a != act {
+                act = a;
+                state::host(|h| h.activity = act.clone());
+                let m = serde_json::json!({ "type": "activity", "activity": crate::activity::Activity::to_json(&act) });
+                ws.send(Message::text(m.to_string()))?;
+            }
+        }
+        if CALL.swap(false, Ordering::Relaxed) {
+            ws.send(Message::text(r#"{"type":"call"}"#))?;
         }
         let msg = match ws.read() {
             Ok(m) => m,
@@ -189,6 +235,18 @@ fn run_host(url: &str, invite: &str, secret: &str, punch: &UnboundedSender<Vec<S
                     .unwrap_or_default();
                 if !addrs.is_empty() {
                     let _ = punch.send(addrs);
+                }
+            }
+            // Resposta do "Chamar amigos": quantos foram chamados (-1 = cedo demais; `wait` s).
+            Some("called") => {
+                let n = v["n"].as_i64().unwrap_or(0) as i32;
+                let wait = v["wait"].as_u64().unwrap_or(0) as u32;
+                state::host(|h| h.called = Some((Instant::now(), n, wait)));
+                if n >= 0 {
+                    log(crate::tr!(
+                        "[chamar amigos] chamado enviado para {n} amigo(s) com o GameStream aberto.",
+                        "[call friends] sent to {n} friend(s) with GameStream open."
+                    ));
                 }
             }
             Some("error") => bail!("{}", v["error"].as_str().unwrap_or("erro")),

@@ -70,6 +70,10 @@ pub struct HostStatus {
     /// Versão leve (720p) rodando para quem tem conexão fraca, e o bitrate dela.
     pub low_active: bool,
     pub low_bitrate: u32,
+    /// O que os amigos veem no aviso ("jogando ..." ou o título), enviado à sala.
+    pub activity: Option<crate::activity::Activity>,
+    /// Último "Chamar amigos": (quando, quantos foram chamados ou -1 se cedo demais, segundos de espera).
+    pub called: Option<(std::time::Instant, i32, u32)>,
 }
 
 /// Uma amostra das estatísticas (para o gráfico da conexão).

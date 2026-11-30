@@ -1,6 +1,7 @@
 // Sem janela de console quando aberto com dois cliques (a interface é gráfica).
 #![windows_subsystem = "windows"]
 
+mod activity;
 mod audio;
 mod avatar;
 mod cam;
@@ -365,6 +366,11 @@ fn cli() -> Result<()> {
                         host::set_camera(Some(String::new()));
                     } else if code == "cam off" {
                         host::set_camera(None);
+                    } else if let Some(t) = code.strip_prefix("title") {
+                        // Título que aparece no aviso para os amigos ("title" sozinho apaga).
+                        activity::set_title(t.trim());
+                    } else if code == "call" {
+                        room::call_friends();
                     } else if code == "privacy on" || code == "privacy off" {
                         host::set_privacy(code == "privacy on");
                     } else if let Some(id) = code.strip_prefix("image ") {

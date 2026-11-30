@@ -198,6 +198,27 @@ fn setup_style(ctx: &egui::Context) {
 
 // ---------- componentes visuais ----------
 
+/// Campo "Título da transmissão" (opcional): aparece no aviso para os amigos.
+fn title_field(ui: &mut egui::Ui, title: &mut String, id: &str) {
+    ui.horizontal(|ui| {
+        ui.label(crate::tr!("📣 Título:", "📣 Title:"));
+        let r = ui.add(
+            egui::TextEdit::singleline(title)
+                .id_salt(id)
+                .char_limit(crate::activity::MAX_LEN)
+                .hint_text(crate::tr!("opcional, ex.: Ranked até o diamante", "optional, e.g. Ranked grind"))
+                .desired_width(f32::INFINITY),
+        );
+        if r.changed() {
+            crate::activity::set_title(title);
+        }
+        r.on_hover_text(crate::tr!(
+            "Aparece no aviso para quem já te assistiu. Vazio: mostra o jogo que estiver na tela (ou só \"ao vivo\"). No modo privacidade não aparece nada.",
+            "Shown in the notice to people who have watched you. Empty: shows the game on screen (or just \"live\"). Nothing is shown in privacy mode."
+        ));
+    });
+}
+
 fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
         .fill(pal().card)
@@ -483,6 +504,8 @@ struct App {
     speed: Option<std::sync::Arc<std::sync::Mutex<Option<Result<f64, String>>>>>,
     preview: bool,
     follow_game: bool,
+    /// Título da transmissão (opcional) que aparece no aviso para os amigos.
+    stream_title: String,
     audio_delay: u32,
     host_image: crate::control::Image,
     view_image: Option<crate::control::Image>,
@@ -559,6 +582,7 @@ impl App {
             speed: None,
             preview: true,
             follow_game: true,
+            stream_title: String::new(),
             audio_delay: 0,
             host_image: crate::control::Image::default(),
             view_image: None,
@@ -776,6 +800,7 @@ impl App {
                     host::set_image(self.host_image);
                 }
             });
+            title_field(ui, &mut self.stream_title, "title_setup");
             ui.checkbox(&mut self.preview, crate::i18n::t("👁  Exibir pré-visualização da transmissão (sem áudio)"));
             hint(
                 ui,
@@ -1176,6 +1201,57 @@ impl App {
                 });
             }
 
+            if st.room.is_some() {
+                let title = &mut self.stream_title;
+                card(ui, &crate::tr!("📣 Amigos", "📣 Friends"), |ui| {
+                    let nick = crate::settings::nick();
+                    let seen = match &st.activity {
+                        Some(a) if a.kind == "game" => crate::tr!("{} está jogando {}", "{} is playing {}", nick, a.text),
+                        Some(a) => crate::tr!("{} está ao vivo: \"{}\"", "{} is live: \"{}\"", nick, a.text),
+                        None => crate::tr!("{} está ao vivo", "{} is live", nick),
+                    };
+                    ui.label(RichText::new(crate::tr!("Quem já te assistiu vê: {}", "People who watched you see: {}", seen)).color(pal().muted));
+                    title_field(ui, title, "title_live");
+                    ui.horizontal(|ui| {
+                        // No máximo a cada 4 minutos (o servidor também confere).
+                        let left = st
+                            .called
+                            .filter(|(_, n, _)| *n >= 0)
+                            .map(|(t, ..)| 240 - t.elapsed().as_secs() as i64)
+                            .filter(|s| *s > 0);
+                        let can = st.room_online && left.is_none();
+                        if ui
+                            .add_enabled(can, egui::Button::new(RichText::new(crate::tr!("📣 Chamar amigos", "📣 Call friends")).strong()))
+                            .on_hover_text(crate::tr!(
+                                "Mostra um aviso \"{} está te chamando\" para quem já te assistiu e está com o GameStream aberto agora (no máximo a cada 4 minutos).",
+                                "Shows a \"{} is calling you\" popup to people who have watched you and have GameStream open now (at most every 4 minutes).",
+                                nick
+                            ))
+                            .clicked()
+                        {
+                            crate::room::call_friends();
+                        }
+                        match st.called {
+                            Some((t, n, _)) if n >= 0 && t.elapsed() < Duration::from_secs(600) => {
+                                let txt = if n == 0 {
+                                    crate::tr!("Ninguém com o GameStream aberto agora.", "Nobody has GameStream open right now.")
+                                } else {
+                                    crate::tr!("Chamado enviado para {} amigo(s).", "Call sent to {} friend(s).", n)
+                                };
+                                ui.label(RichText::new(txt).small().color(pal().muted));
+                            }
+                            Some((t, _, wait)) if t.elapsed() < Duration::from_secs(wait as u64) => {
+                                ui.label(RichText::new(crate::tr!("Espere um pouco para chamar de novo.", "Wait a bit to call again.")).small().color(pal().muted));
+                            }
+                            _ => {}
+                        }
+                        if let Some(s) = left {
+                            ui.label(RichText::new(crate::tr!("(de novo em {}:{:02})", "(again in {}:{:02})", s / 60, s % 60)).small().color(pal().muted));
+                        }
+                    });
+                });
+            }
+
             card(ui, crate::i18n::t("Convite"), |ui| {
                 if let Some(room) = &st.room {
                     ui.horizontal(|ui| {
@@ -1451,10 +1527,11 @@ impl App {
                     self.recent_avatars =
                         (std::time::Instant::now(), recent.iter().filter_map(|r| Some((r.code.clone(), crate::settings::recent_avatar(&r.code)?))).collect());
                 }
-                // Quais estão ao vivo: o servidor avisa na hora (src/notify.rs, que também mostra a notificação).
-                let live = crate::notify::live();
+                // Quem está ao vivo/online e o que está jogando: o servidor avisa na hora (src/notify.rs).
+                let rooms = crate::notify::rooms();
                 let mut recent = recent;
-                recent.sort_by_key(|r| !live.get(&r.code).copied().unwrap_or(false)); // ao vivo primeiro
+                // Ao vivo primeiro, depois online.
+                recent.sort_by_key(|r| rooms.get(&r.code).map_or(2, |i| if i.live { 0 } else if i.online { 1 } else { 2 }));
                 let mut connect_to: Option<String> = None;
                 let (avatars, recent_av) = (&mut self.avatars, &self.recent_avatars.1);
                 card(ui, crate::i18n::t("Salas recentes"), |ui| {
@@ -1465,14 +1542,27 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(if r.name.is_empty() { crate::room::display(&r.code) } else { r.name.clone() }).strong());
-                                    match live.get(&r.code) {
-                                        Some(true) => pill(ui, crate::i18n::t("AO VIVO"), pal().live),
-                                        Some(false) => {
+                                    match rooms.get(&r.code) {
+                                        Some(i) if i.live => pill(ui, crate::i18n::t("AO VIVO"), pal().live),
+                                        Some(i) if i.online => {
+                                            ui.label(RichText::new(crate::tr!("● online", "● online")).small().color(pal().ok))
+                                                .on_hover_text(crate::tr!("Está com o GameStream aberto (não está transmitindo).", "Has GameStream open (not streaming)."));
+                                        }
+                                        Some(_) => {
                                             ui.label(RichText::new(crate::i18n::t("offline")).small().color(pal().muted));
                                         }
                                         None => {}
                                     }
                                 });
+                                match rooms.get(&r.code).and_then(|i| i.activity.clone()) {
+                                    Some(a) if a.kind == "game" => {
+                                        ui.label(RichText::new(format!("🎮 {}", a.text)).small().color(pal().text));
+                                    }
+                                    Some(a) => {
+                                        ui.label(RichText::new(format!("“{}”", a.text)).small().color(pal().text));
+                                    }
+                                    None => {}
+                                }
                                 ui.label(RichText::new(format!("{}  ·  {}", crate::room::display(&r.code), ago(r.last))).small().color(pal().muted));
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2011,6 +2101,7 @@ impl App {
             "window": self.sel_window.as_ref().map(|(_, t)| t.clone()),
             "preview": self.preview,
             "follow_game": self.follow_game,
+            "stream_title": self.stream_title,
             "audio_delay": self.audio_delay,
             "image": img_json(&self.host_image),
             "view_image": self.view_image.as_ref().map(img_json),
@@ -2058,6 +2149,8 @@ impl App {
         self.last_src_kind = self.src_kind;
         self.preview = b("preview", self.preview);
         self.follow_game = b("follow_game", self.follow_game);
+        self.stream_title = p["stream_title"].as_str().unwrap_or("").chars().take(crate::activity::MAX_LEN).collect();
+        crate::activity::set_title(&self.stream_title);
         self.audio_delay = n("audio_delay", self.audio_delay).min(500);
         crate::audio::set_audio_delay(self.audio_delay);
         if p["image"].is_object() {

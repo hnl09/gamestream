@@ -431,6 +431,17 @@ pub fn release_viewer(code: &str) -> Result<usize> {
     Ok(n)
 }
 
+/// Fonte transmitida agora (para o "jogando ..." que os amigos veem no aviso; src/activity.rs).
+static LIVE_SOURCE: Mutex<Option<Source>> = Mutex::new(None);
+
+pub fn live_source() -> Option<Source> {
+    LIVE_SOURCE.lock().unwrap().clone()
+}
+
+fn set_live_source(s: &Source) {
+    *LIVE_SOURCE.lock().unwrap() = Some(s.clone());
+}
+
 /// "Seguir o jogo": transmitindo um launcher, troca sozinho para o jogo que ele abrir (e volta).
 static FOLLOW: AtomicBool = AtomicBool::new(false);
 /// Muda quando a pessoa escolhe outra fonte (o "seguir o jogo" recomeça a partir dela).
@@ -481,6 +492,7 @@ async fn follow_game(current_source: &Mutex<Source>, cap_tx: &watch::Sender<Capt
             crate::follow::Action::Switch(src, msg) => match capture_for(&src, gfx) {
                 Ok(c) => {
                     log(msg);
+                    set_live_source(&src);
                     *current_source.lock().unwrap() = src;
                     let _ = cap_tx.send(c);
                 }
@@ -1654,6 +1666,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
 
     let (cap_tx, cap_rx) = watch::channel(cap.clone());
     let current_source = Mutex::new(o.source.clone());
+    set_live_source(&o.source);
     let tracker = track_window(&current_source, &cap_tx);
     let follower = follow_game(&current_source, &cap_tx, gfx);
     // Troca de monitor/janela durante a transmissão: o encoder reinicia com a nova fonte e os
@@ -1665,6 +1678,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
             match capture_for(&src, gfx) {
                 Ok(c) => {
                     log(crate::tr!("Fonte alterada para {}.", "Source changed to {}.", source_desc(&src)));
+                    set_live_source(&src);
                     *current_source.lock().unwrap() = src;
                     let _ = cap_tx.send(c);
                     USER_SWITCH.fetch_add(1, Ordering::Relaxed);
