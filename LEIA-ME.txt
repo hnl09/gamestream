@@ -118,8 +118,12 @@ ASSISTIR
      vídeo (um clique simples aponta). Se a conexão de alguém for mais fraca
      que a dos outros, só essa pessoa recebe uma versão mais leve (720p).
   9. Fechar a janela deixa o GameStream na bandeja (perto do relógio); para
-     sair, clique com o botão direito no ícone e em "Sair". No menu ⚙ dá para
-     escolher "Iniciar com o Windows".
+     sair, clique com o botão direito no ícone e em "Sair". O GameStream
+     inicia com o Windows, só na bandeja (dá para desligar no menu ⚙).
+     Quando alguém das suas "Salas recentes" começa a transmitir, você é
+     avisado na hora por um aviso do GameStream no canto da tela ("Fulano
+     está ao vivo"), mesmo com as notificações do Windows desligadas. Clique
+     para assistir. Também dá para desligar no menu ⚙.
   10. Se a conexão cair, o aplicativo reconecta sozinho (até 3 minutos) na
      mesma janela de vídeo. As salas em que você entrou ficam em "Salas
      recentes" para entrar de novo com um clique.

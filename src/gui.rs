@@ -111,12 +111,14 @@ pub fn run(join: Option<String>, hidden: bool) -> eframe::Result<()> {
     eframe::run_native(
         "GameStream",
         opts,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             setup_style(&cc.egui_ctx);
             let app = App::new();
             // Recebe links abertos enquanto o app está aberto.
             app.rt.spawn(crate::link::serve(cc.egui_ctx.clone()));
             crate::tray::start(cc.egui_ctx.clone());
+            // Avisa quando alguém das salas recentes começa a transmitir.
+            crate::notify::start(cc.egui_ctx.clone());            std::thread::spawn(crate::settings::apply_autostart_default);
             Ok(Box::new(app))
         }),
     )
@@ -517,9 +519,6 @@ struct App {
     update_blocked: bool,
     /// Última interação do usuário (atualização com o app aberto só depois de um tempo parado).
     last_input: std::time::Instant,
-    /// Salas recentes ao vivo agora (código -> ao vivo) e quando foi a última consulta.
-    live_rooms: Arc<std::sync::Mutex<HashMap<String, bool>>>,
-    live_checked: Option<std::time::Instant>,
     /// Sala para entrar assim que a conexão atual terminar (link aberto enquanto assistia outra).
     join_after_stop: Option<String>,
     /// Câmeras do PC (listadas em segundo plano) e a escolhida.
@@ -589,8 +588,6 @@ impl App {
             update_started: false,
             update_blocked: false,
             last_input: std::time::Instant::now(),
-            live_rooms: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            live_checked: None,
             saved_prefs: String::new(),
             prefs_changed: None,
             join_after_stop: None,
@@ -1454,21 +1451,8 @@ impl App {
                     self.recent_avatars =
                         (std::time::Instant::now(), recent.iter().filter_map(|r| Some((r.code.clone(), crate::settings::recent_avatar(&r.code)?))).collect());
                 }
-                // Quais estão ao vivo: consulta o servidor de encontro a cada 60 s (só com a janela em foco).
-                let focused = ui.ctx().input(|i| i.focused);
-                if focused && self.live_checked.map_or(true, |t| t.elapsed() > Duration::from_secs(60)) {
-                    self.live_checked = Some(std::time::Instant::now());
-                    if let Some(server) = crate::room::server() {
-                        let codes: Vec<String> = recent.iter().map(|r| r.code.clone()).collect();
-                        let live = self.live_rooms.clone();
-                        std::thread::spawn(move || {
-                            if let Ok(m) = crate::room::status(&server, &codes) {
-                                *live.lock().unwrap() = m;
-                            }
-                        });
-                    }
-                }
-                let live = self.live_rooms.lock().unwrap().clone();
+                // Quais estão ao vivo: o servidor avisa na hora (src/notify.rs, que também mostra a notificação).
+                let live = crate::notify::live();
                 let mut recent = recent;
                 recent.sort_by_key(|r| !live.get(&r.code).copied().unwrap_or(false)); // ao vivo primeiro
                 let mut connect_to: Option<String> = None;
@@ -2398,6 +2382,17 @@ impl eframe::App for App {
                             {
                                 crate::settings::set_autostart(a);
                                 self.autostart = Some(a);
+                            }
+                            let mut nl = crate::settings::notify_live();
+                            if ui
+                                .checkbox(&mut nl, crate::tr!("📣 Avisar quando um amigo entrar ao vivo", "📣 Notify me when a friend goes live"))
+                                .on_hover_text(crate::tr!(
+                                    "Avisa na hora, no canto da tela, quando alguém das suas Salas recentes começa a transmitir (com o GameStream aberto, mesmo que só na bandeja). É o aviso do próprio GameStream: aparece mesmo com as notificações do Windows desligadas. Clique para assistir.",
+                                    "Shows a popup in the corner of the screen right away when someone in your Recent rooms starts streaming (with GameStream open, even just in the tray). It's GameStream's own popup: it shows even with Windows notifications turned off. Click it to watch."
+                                ))
+                                .changed()
+                            {
+                                crate::settings::set_notify_live(nl);
                             }
                             if ui
                                 .button(crate::i18n::t("📄 Abrir pasta de logs"))

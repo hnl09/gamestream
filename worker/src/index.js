@@ -7,6 +7,8 @@
 //   GET  /v1/health                    -> {"ok":true}
 //   GET  /v1/room/<CODE>/host          -> WebSocket do transmissor (mantém a sala aberta)
 //   POST /v1/room/<CODE>/join          -> espectador: {"reply":[...]} -> {"invite":"GS-..."}
+//   GET  /v1/room/<CODE>/watch         -> WebSocket de quem já assistiu: {"type":"state","live":bool}
+//                                         na conexão e sempre que o transmissor entra/sai do ar
 //   POST /v1/speedtest                 -> descarta o corpo e devolve {"bytes":N}
 //   POST /v1/status                    -> {"codes":["KX792B",...]} -> {"live":{"KX792B":true,...}}
 //   GET  /j/<CODE>                     -> página "entrar na sala" (abre gamestream://join/<CODE>)
@@ -73,6 +75,8 @@ async function allowed(env, request, heavy) {
 }
 
 const MAX_STATUS_CODES = 8;
+// Quantos podem ficar "de olho" numa sala ao mesmo tempo (quem já assistiu e está com o app aberto).
+const MAX_WATCHERS = 500;
 
 const RELEASES = "https://github.com/hnl09/gamestream/releases/latest";
 
@@ -221,6 +225,18 @@ export class Room {
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
 
+    // Quem já assistiu fica "de olho" na sala: recebe {"type":"state","live":...} na hora em que o
+    // transmissor entra ou sai. Conexão hibernável: parada, não custa nada; as mensagens que a sala
+    // manda e os pings de protocolo do cliente não são cobrados.
+    if (action === "watch") {
+      if (request.headers.get("Upgrade") !== "websocket") return json({ error: "expected websocket" }, 426);
+      if (this.ctx.getWebSockets("watch").length >= MAX_WATCHERS) return json({ error: "too many watchers" }, 429);
+      const pair = new WebSocketPair();
+      this.ctx.acceptWebSocket(pair[1], ["watch"]);
+      pair[1].send(JSON.stringify({ type: "state", live: this.hosts().length > 0 }));
+      return new Response(null, { status: 101, webSocket: pair[0] });
+    }
+
     if (action === "status") {
       return json({ live: this.hosts().length > 0 });
     }
@@ -241,6 +257,8 @@ export class Room {
   }
 
   async webSocketMessage(ws, message) {
+    // Quem só está "de olho" não manda nada que interesse.
+    if (this.ctx.getTags(ws).includes("watch")) return;
     let msg;
     try {
       msg = JSON.parse(typeof message === "string" ? message : new TextDecoder().decode(message));
@@ -273,18 +291,44 @@ export class Room {
       if (old !== ws) old.close(4002, "replaced");
     }
     // O estado fica na própria conexão (sobrevive à hibernação da sala).
+    const wasLive = this.hosts().length > 0;
     ws.serializeAttachment({ code: att.code, ready: true, invite: msg.invite });
     ws.send(JSON.stringify({ type: "ok" }));
+    // Entrou ao vivo: avisa na hora quem está de olho (mensagens enviadas não são cobradas).
+    if (!wasLive) this.broadcast(true);
   }
 
   // Conexões de transmissor já identificadas ("hello" aceito).
-  hosts() {
-    return this.ctx.getWebSockets().filter((w) => (w.deserializeAttachment() || {}).ready);
+  hosts(except) {
+    return this.ctx
+      .getWebSockets()
+      .filter((w) => w !== except && !this.ctx.getTags(w).includes("watch") && (w.deserializeAttachment() || {}).ready);
+  }
+
+  broadcast(live) {
+    const text = JSON.stringify({ type: "state", live });
+    for (const w of this.ctx.getWebSockets("watch")) {
+      try {
+        w.send(text);
+      } catch {}
+    }
+  }
+
+  // O transmissor saiu (e não ficou outro conectado no lugar): avisa que a sala saiu do ar.
+  hostGone(ws) {
+    if (this.ctx.getTags(ws).includes("watch")) return;
+    if (!(ws.deserializeAttachment() || {}).ready) return;
+    if (this.hosts(ws).length === 0) this.broadcast(false);
   }
 
   webSocketClose(ws, code, reason) {
+    this.hostGone(ws);
     try {
       ws.close(code, reason);
     } catch {}
+  }
+
+  webSocketError(ws) {
+    this.hostGone(ws);
   }
 }

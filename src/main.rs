@@ -14,6 +14,8 @@ mod i18n;
 mod invite;
 mod link;
 mod net;
+mod notify;
+mod popup;
 mod procaudio;
 mod remote;
 mod record;

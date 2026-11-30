@@ -42,6 +42,10 @@ struct Extra {
     no_replay: bool,
     /// Pasta escolhida para gravações e replays (vazio = Vídeos\GameStream).
     videos_dir: String,
+    /// Não avisar quando alguém das salas recentes começar a transmitir.
+    no_notify_live: bool,
+    /// "Iniciar com o Windows" já foi ligado uma vez por padrão (depois vale a escolha do usuário).
+    autostart_default: bool,
 }
 
 const MAX_TRUSTED: usize = 200;
@@ -122,6 +126,8 @@ fn init() {
         x.close_quits = saved["close_to_tray"].as_bool() == Some(false);
         x.no_replay = saved["replay"].as_bool() == Some(false);
         x.videos_dir = saved["videos_dir"].as_str().unwrap_or("").to_string();
+        x.no_notify_live = saved["notify_live"].as_bool() == Some(false);
+        x.autostart_default = saved["autostart_default"].as_bool() == Some(true);
         x.trusted = saved["trusted"]
             .as_array()
             .map(|a| {
@@ -150,6 +156,10 @@ fn init() {
 }
 
 fn save() {
+    let (notify_live, autostart_default) = {
+        let x = EXTRA.lock().unwrap();
+        (!x.no_notify_live, x.autostart_default)
+    };
     let (nick, recent, prefs, trusted, sounds, show_cams, to_tray, replay, videos_dir) = {
         let x = EXTRA.lock().unwrap();
         let trusted: Vec<serde_json::Value> = x.trusted.iter().map(|(k, n)| serde_json::json!({ "k": k, "name": n })).collect();
@@ -172,6 +182,8 @@ fn save() {
         "close_to_tray": to_tray,
         "replay": replay,
         "videos_dir": videos_dir,
+        "notify_live": notify_live,
+        "autostart_default": autostart_default,
     });
     let p = path();
     if let Some(dir) = p.parent() {
@@ -301,6 +313,39 @@ pub fn set_autostart(on: bool) {
         vec!["delete".into(), RUN_KEY.into(), "/v".into(), "GameStream".into(), "/f".into()]
     };
     let _ = std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output();
+}
+
+/// Liga "Iniciar com o Windows" (na bandeja) uma vez, na primeira abertura desta versão. Se o
+/// usuário desligar depois, fica desligado. Cópias de teste/compilação (pasta temporária ou de
+/// build) não se registram, para não tomar o lugar do GameStream instalado.
+pub fn apply_autostart_default() {
+    init();
+    {
+        let mut x = EXTRA.lock().unwrap();
+        if x.autostart_default {
+            return;
+        }
+        x.autostart_default = true;
+    }
+    save();
+    let exe = std::env::current_exe().map(|p| p.display().to_string().to_lowercase()).unwrap_or_default();
+    let temp = std::env::var("TEMP").unwrap_or_default().to_lowercase();
+    let throwaway = exe.is_empty() || (!temp.is_empty() && exe.starts_with(&temp)) || exe.contains(r"\target\") || exe.contains(r"-target\");
+    if !throwaway && !autostart() {
+        set_autostart(true);
+    }
+}
+
+/// Avisar (notificação do Windows) quando alguém das salas recentes começar a transmitir (padrão: sim).
+pub fn notify_live() -> bool {
+    init();
+    !EXTRA.lock().unwrap().no_notify_live
+}
+
+pub fn set_notify_live(on: bool) {
+    init();
+    EXTRA.lock().unwrap().no_notify_live = !on;
+    save();
 }
 
 /// Sons de aviso ligados (padrão: sim).

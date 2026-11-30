@@ -121,8 +121,7 @@ pub fn show_main() {
     }
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
-    }
-}
+    }}
 
 /// "Esconde" a janela principal (o app continua na bandeja): tira da tela e da barra de tarefas.
 pub fn hide_main() {
@@ -203,6 +202,47 @@ fn tooltip() -> String {
     s
 }
 
+/// Ícone `size`×`size`: a foto (PNG) ou o ícone do app. Quem pede destrói (DestroyIcon).
+pub fn big_icon(png: Option<&[u8]>, size: i32) -> HICON {
+    use windows::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx;
+    unsafe {
+        let (cx, cy) = (size, size);
+        if let Some(png) = png {
+            if let Ok(h) = CreateIconFromResourceEx(png, true, 0x0003_0000, cx, cy, LR_DEFAULTCOLOR) {
+                return h;
+            }
+        }
+        let inst = GetModuleHandleW(None).unwrap_or_default();
+        match LoadImageW(inst, PCWSTR(1 as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR) {
+            Ok(h) => HICON(h.0),
+            Err(_) => icon(),
+        }
+    }
+}
+
+/// Pedido de aviso próprio (src/popup.rs), entregue à thread da bandeja.
+struct PopupReq {
+    title: String,
+    body: String,
+    code: String,
+    png: Option<Vec<u8>>,
+}
+static POPUP_REQ: std::sync::Mutex<Option<PopupReq>> = std::sync::Mutex::new(None);
+const WM_POPUP: u32 = WM_APP + 2;
+
+/// Mostra o aviso próprio do GameStream (janelinha no canto). Pode ser chamado de qualquer thread.
+pub fn popup(title: &str, body: &str, code: &str, png: Option<&[u8]>) {
+    let h = TRAY_HWND.load(Ordering::Relaxed);
+    if h == 0 {
+        return;
+    }
+    *POPUP_REQ.lock().unwrap() =
+        Some(PopupReq { title: title.to_string(), body: body.to_string(), code: code.to_string(), png: png.map(|p| p.to_vec()) });
+    unsafe {
+        let _ = PostMessageW(HWND(h as _), WM_POPUP, WPARAM(0), LPARAM(0));
+    }
+}
+
 fn add_icon(hwnd: HWND) {
     let nid = notify_data(hwnd, &tooltip());
     unsafe {
@@ -275,6 +315,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main(),
                 WM_RBUTTONUP => menu(hwnd),
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_POPUP => {
+            let req = POPUP_REQ.lock().unwrap().take();
+            if let Some(r) = req {
+                crate::popup::show(&r.title, &r.body, &r.code, r.png.as_deref());
             }
             LRESULT(0)
         }

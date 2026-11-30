@@ -217,21 +217,6 @@ pub fn join(server: &str, code: &str, reply: &[SocketAddr]) -> Result<String> {
     Ok(v["invite"].as_str().context(crate::i18n::t("resposta inesperada do servidor"))?.to_string())
 }
 
-/// Quais salas estão ao vivo agora (para a lista de salas recentes). Códigos sem hífen.
-pub fn status(server: &str, codes: &[String]) -> Result<std::collections::HashMap<String, bool>> {
-    let body = serde_json::json!({ "codes": codes });
-    let text = agent()
-        .post(&format!("{server}/v1/status"))
-        .set("content-type", "application/json")
-        .send_string(&body.to_string())?
-        .into_string()?;
-    let v: serde_json::Value = serde_json::from_str(&text)?;
-    Ok(v["live"]
-        .as_object()
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_bool() == Some(true))).collect())
-        .unwrap_or_default())
-}
-
 // ---------- teste de velocidade ----------
 
 /// Corpo do teste de velocidade: repete os dados até o prazo (ou até `max` bytes).
