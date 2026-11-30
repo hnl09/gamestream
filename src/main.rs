@@ -13,6 +13,7 @@ mod gui;
 mod host;
 mod i18n;
 mod invite;
+mod library;
 mod link;
 mod net;
 mod notify;

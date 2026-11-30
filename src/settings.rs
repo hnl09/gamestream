@@ -332,6 +332,14 @@ pub fn set_autostart(on: bool) {
     let _ = std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output();
 }
 
+/// Cópia de teste/compilação (pasta temporária ou de build): não mexe no registro do Windows
+/// (link gamestream:// e iniciar com o Windows), para não tomar o lugar do GameStream instalado.
+pub fn throwaway_exe() -> bool {
+    let exe = std::env::current_exe().map(|p| p.display().to_string().to_lowercase()).unwrap_or_default();
+    let temp = std::env::var("TEMP").unwrap_or_default().to_lowercase();
+    exe.is_empty() || (!temp.is_empty() && exe.starts_with(&temp)) || exe.contains(r"\target\") || exe.contains(r"-target\")
+}
+
 /// Liga "Iniciar com o Windows" (na bandeja) uma vez, na primeira abertura desta versão. Se o
 /// usuário desligar depois, fica desligado. Cópias de teste/compilação (pasta temporária ou de
 /// build) não se registram, para não tomar o lugar do GameStream instalado.
@@ -345,10 +353,7 @@ pub fn apply_autostart_default() {
         x.autostart_default = true;
     }
     save();
-    let exe = std::env::current_exe().map(|p| p.display().to_string().to_lowercase()).unwrap_or_default();
-    let temp = std::env::var("TEMP").unwrap_or_default().to_lowercase();
-    let throwaway = exe.is_empty() || (!temp.is_empty() && exe.starts_with(&temp)) || exe.contains(r"\target\") || exe.contains(r"-target\");
-    if !throwaway && !autostart() {
+    if !throwaway_exe() && !autostart() {
         set_autostart(true);
     }
 }

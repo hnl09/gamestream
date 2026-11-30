@@ -556,6 +556,8 @@ pub async fn run(
                         });
                     } else {
                         let path = file_name(crate::i18n::t("Gravação"));
+                        // O que está sendo transmitido (jogo, janela ou monitor), para a página Gravações.
+                        crate::library::remember(&path);
                         match Muxer::start(&ffmpeg, &path, audio_fmt, true) {
                             Ok(m) => {
                                 crate::state::log(crate::tr!("[gravação] gravando em {} (começa no próximo quadro-chave)", "[recording] recording to {} (starts at the next keyframe)", path.display()));
@@ -583,6 +585,7 @@ pub async fn run(
                     let v: Vec<Au> = ring_v.iter().skip(first).cloned().collect();
                     let a: Vec<(Instant, Bytes)> = ring_a.iter().cloned().collect();
                     let path = file_name(crate::i18n::t("Replay"));
+                    crate::library::remember(&path);
                     let ffmpeg = ffmpeg.clone();
                     crate::state::log(crate::i18n::t("[replay] salvando os últimos 30 segundos..."));
                     tokio::spawn(async move {

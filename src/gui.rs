@@ -132,15 +132,21 @@ pub fn run(join: Option<String>, hidden: bool) -> eframe::Result<()> {
         *crate::link::PENDING.lock().unwrap() = join;
     }
     crate::link::register_scheme();
-    let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("GameStream")
-            .with_inner_size([760.0, 820.0])
-            .with_min_inner_size([600.0, 560.0])
-            .with_visible(!hidden)
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("GameStream")
+        .with_inner_size([760.0, 820.0])
+        .with_min_inner_size([600.0, 560.0])
+        .with_visible(!hidden)
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default());
+    // Testes automatizados: abre num lugar fixo ("x,y") e sem pegar o foco (não atrapalha quem está
+    // usando o PC, nem um jogo aberto em outro monitor).
+    if let Some((x, y)) = std::env::var("GAMESTREAM_TEST_WINDOW").ok().and_then(|v| {
+        let (x, y) = v.split_once(',')?;
+        Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
+    }) {
+        viewport = viewport.with_position([x, y]).with_active(false);
+    }
+    let opts = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "GameStream",
         opts,
@@ -286,7 +292,11 @@ fn title_field(ui: &mut egui::Ui, title: &mut String, id: &str) {
 fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, badge: usize) -> egui::Response {
     let p = pal();
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 60.0), egui::Sense::click());
+    // Id fixo pelo nome (ids automáticos se confundiam entre o menu de cima e o "Ajustes" embaixo).
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 60.0), egui::Sense::hover());
+    let resp = ui.interact(rect, egui::Id::new(("nav-item", label)), egui::Sense::click());
+    // Nome para leitores de tela (e automação), já que o botão é desenhado à mão.
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label));
     let r = rect.shrink2(egui::vec2(8.0, 3.0));
     let painter = ui.painter();
     if selected {
@@ -333,6 +343,48 @@ fn theme_swatch(ui: &mut egui::Ui, th: crate::settings::Theme, selected: bool) -
     let (w, col) = if selected { (2.0_f32, pal().accent) } else if resp.hovered() { (1.5, pal().muted) } else { (1.0, pal().border) };
     painter.rect_stroke(rect, 10.0, Stroke::new(w, col));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Abas dentro de uma tela (botões lado a lado). `items` = (rótulo, número no selo; 0 = sem selo).
+fn sub_tabs(ui: &mut egui::Ui, cur: &mut u8, items: &[(String, usize)]) {
+    let p = pal();
+    egui::Frame::none().fill(p.card).stroke(Stroke::new(1.0_f32, p.border)).rounding(p.radius).inner_margin(4.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.columns(items.len(), |cols| {
+            for (i, (label, badge)) in items.iter().enumerate() {
+                let sel = *cur as usize == i;
+                let (fill, col) = if sel { (p.accent, p.on_accent) } else { (Color32::TRANSPARENT, p.muted) };
+                let w = cols[i].available_width();
+                let r = cols[i].add_sized(
+                    [w, 32.0],
+                    egui::Button::new(RichText::new(label).font(semibold(13.0)).color(col)).fill(fill).stroke(Stroke::NONE).rounding(p.radius * 0.7).wrap_mode(egui::TextWrapMode::Truncate),
+                );
+                if *badge > 0 {
+                    let c = r.rect.right_top() + egui::vec2(-9.0, 9.0);
+                    cols[i].painter().circle_filled(c, 8.0, p.live);
+                    cols[i].painter().text(c, egui::Align2::CENTER_CENTER, badge.min(&99).to_string(), semibold(10.0), Color32::WHITE);
+                }
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    *cur = i as u8;
+                }
+            }
+        });
+    });
+    ui.add_space(10.0);
+}
+
+/// Marca da última mensagem vista no chat (para contar as não lidas).
+fn chat_tail(chat: &[crate::control::ChatMsg]) -> Option<(String, String)> {
+    chat.last().map(|m| (m.id.clone(), m.text.clone()))
+}
+
+/// Mensagens de outras pessoas depois da última vista (reações não contam).
+fn unread_chat(chat: &[crate::control::ChatMsg], me: &str, seen: &Option<(String, String)>) -> usize {
+    let start = match seen {
+        Some((id, text)) => chat.iter().rposition(|m| &m.id == id && &m.text == text).map_or(0, |i| i + 1),
+        None => 0,
+    };
+    chat[start..].iter().filter(|m| !m.react && m.id != me && m.ping.is_none() && m.draw.is_none()).count()
 }
 
 fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
@@ -609,8 +661,16 @@ impl Task {
 struct App {
     rt: tokio::runtime::Runtime,
     tab: Tab,
+    /// Aba aberta dentro da tela "ao vivo" (transmitindo / assistindo) e a última mensagem lida do chat.
+    host_sub: u8,
+    view_sub: u8,
+    host_chat_seen: Option<(String, String)>,
+    view_chat_seen: Option<(String, String)>,
     /// Vídeos na pasta de gravações (lida de tempos em tempos): (quando, [(arquivo, bytes, data)]).
     rec_files: (std::time::Instant, Vec<(std::path::PathBuf, u64, u64)>),
+    /// Miniaturas dos vídeos (None = ainda não existe) e quando foram conferidas.
+    thumbs: HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
+    thumbs_checked: std::time::Instant,
     show_log: bool,
     // host
     src_kind: SrcKind,
@@ -742,6 +802,12 @@ impl App {
             want_kbm: true,
             recent_avatars: (std::time::Instant::now() - Duration::from_secs(60), HashMap::new()),
             rec_files: (std::time::Instant::now() - Duration::from_secs(60), Vec::new()),
+            thumbs: HashMap::new(),
+            thumbs_checked: std::time::Instant::now() - Duration::from_secs(60),
+            host_sub: 0,
+            view_sub: 0,
+            host_chat_seen: None,
+            view_chat_seen: None,
             startup: (!crate::updater::auto_update_disabled()).then(std::time::Instant::now),
             update_started: false,
             update_blocked: false,
@@ -1119,354 +1185,467 @@ impl App {
                     hint(ui, crate::i18n::t("Detectando o encoder da placa de vídeo e inicializando a conexão."));
                 }
             });
-        } else {
-            card(ui, "", |ui| {
-                ui.horizontal(|ui| {
-                    pill(ui, crate::i18n::t("AO VIVO"), pal().live);
-                    ui.label(RichText::new(&self.live_desc).strong());
-                });
+            return;
+        }
+
+        // ---- Cabeçalho: o essencial sempre à vista ----
+        card(ui, "", |ui| {
+            ui.horizontal(|ui| {
+                pill(ui, crate::i18n::t("AO VIVO"), pal().live);
                 // Trocar monitor/janela sem encerrar a transmissão.
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(crate::i18n::t("Trocar fonte:")).small().color(pal().muted));
-                    let mut chosen: Option<(Source, String)> = None;
-                    egui::ComboBox::from_id_salt("live_source")
-                        .width(ui.available_width() - 40.0)
-                        .selected_text(&self.live_desc)
-                        .show_ui(ui, |ui| {
-                            for m in &self.monitors {
-                                if ui.selectable_label(false, format!("\u{E32E}  {}", m.label())).clicked() {
-                                    chosen = Some((Source::Monitor(m.idx), m.label()));
-                                }
+                let mut chosen: Option<(Source, String)> = None;
+                egui::ComboBox::from_id_salt("live_source")
+                    .width(ui.available_width() - 44.0)
+                    .selected_text(RichText::new(&self.live_desc).strong())
+                    .show_ui(ui, |ui| {
+                        for m in &self.monitors {
+                            if ui.selectable_label(false, format!("\u{E32E}  {}", m.label())).clicked() {
+                                chosen = Some((Source::Monitor(m.idx), m.label()));
                             }
-                            ui.separator();
-                            for w in &self.windows {
-                                if ui.selectable_label(false, format!("\u{E26E}  {}", w.title)).clicked() {
-                                    chosen = Some((
-                                        Source::Window { hwnd: w.hwnd, title: w.title.clone() },
-                                        crate::tr!("Janela: {}", "Window: {}", w.title),
-                                    ));
-                                }
+                        }
+                        ui.separator();
+                        for w in &self.windows {
+                            if ui.selectable_label(false, format!("\u{E26E}  {}", w.title)).clicked() {
+                                chosen = Some((Source::Window { hwnd: w.hwnd, title: w.title.clone() }, crate::tr!("Janela: {}", "Window: {}", w.title)));
                             }
-                        });
-                    if ui.button("\u{E094}").on_hover_text(crate::i18n::t("Atualizar listas de monitores, janelas e áudio")).clicked() {
-                        self.refresh();
-                    }
-                    if let Some((src, desc)) = chosen {
-                        match host::switch_source(src) {
-                            Ok(()) => self.live_desc = desc,
-                            Err(e) => state::log(format!("{e:#}")),
                         }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.columns(4, |c| {
-                    stat(&mut c[0], crate::i18n::t("Espectadores"), st.viewers.len().to_string());
-                    stat(&mut c[1], crate::i18n::t("Bitrate alvo"), format!("{} Mbps", st.bitrate));
-                    stat(&mut c[2], crate::i18n::t("Taxa de saída"), format!("{:.1} Mbps", st.mbps));
-                    stat(&mut c[3], crate::i18n::t("Upload total"), format!("{:.0} Mbps", st.mbps * st.viewers.len() as f64));
-                });
-                egui::CollapsingHeader::new(crate::i18n::t("\u{E154} Gráfico da transmissão (últimos 6 minutos)")).default_open(false).show(ui, |ui| {
-                    let out: Vec<f32> = st.history.iter().map(|s| s.mbps).collect();
-                    let target: Vec<f32> = st.history.iter().map(|s| s.fps).collect();
-                    line_chart(ui, crate::i18n::t("Taxa de saída (linha tracejada: bitrate alvo)"), "Mbps", &out, pal().ok, Some((&target, pal().muted)));
-                });
-                if let Some(f) = &st.follow {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(f).small().color(pal().accent));
-                        if ui.small_button(crate::i18n::t("Desligar")).on_hover_text(crate::i18n::t("Para de trocar sozinho entre o launcher e o jogo")).clicked() {
-                            self.follow_game = false;
-                            host::set_follow(false);
-                        }
-                    });
-                } else if self.src_kind == SrcKind::Window && !self.follow_game {
-                    if ui.small_button(crate::i18n::t("\u{E26E} Seguir o jogo")).on_hover_text(crate::i18n::t("Quando o launcher abrir o jogo, a transmissão troca sozinha (e volta quando o jogo fechar)")).clicked() {
-                        self.follow_game = true;
-                        host::set_follow(true);
+                    })
+                    .response
+                    .on_hover_text(crate::i18n::t("Trocar fonte:"));
+                if ui.button("\u{E094}").on_hover_text(crate::i18n::t("Atualizar listas de monitores, janelas e áudio")).clicked() {
+                    self.refresh();
+                }
+                if let Some((src, desc)) = chosen {
+                    match host::switch_source(src) {
+                        Ok(()) => self.live_desc = desc,
+                        Err(e) => state::log(format!("{e:#}")),
                     }
                 }
-                if st.paused {
-                    ui.label(
-                        RichText::new(crate::i18n::t("\u{E39E} Ninguém assistindo: a codificação está pausada para poupar a placa de vídeo. Volta sozinha quando alguém entrar."))
-                            .small()
-                            .color(pal().muted),
-                    );
-                }
-                ui.horizontal(|ui| {
-                    hint(ui, &format!("Encoder: {}", st.encoder));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if st.preview_open { crate::i18n::t("\u{E220}  Ocultar pré-visualização") } else { crate::i18n::t("\u{E220}  Exibir pré-visualização") };
-                        if ui.button(label).clicked() {
-                            self.preview = !st.preview_open;
-                            host::set_preview(self.preview);
-                        }
-                    });
-                });
             });
+            ui.add_space(4.0);
+            ui.columns(4, |c| {
+                stat(&mut c[0], crate::i18n::t("Espectadores"), st.viewers.len().to_string());
+                stat(&mut c[1], crate::i18n::t("Bitrate alvo"), format!("{} Mbps", st.bitrate));
+                stat(&mut c[2], crate::i18n::t("Taxa de saída"), format!("{:.1} Mbps", st.mbps));
+                stat(&mut c[3], crate::i18n::t("Upload total"), format!("{:.0} Mbps", st.mbps * st.viewers.len() as f64));
+            });
+            ui.add_space(4.0);
 
-            // Privacidade, gravação e replay.
-            card(ui, crate::i18n::t("\u{E8C2} Privacidade, gravação e replay"), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if st.privacy {
-                        if ui
-                            .add(egui::Button::new(RichText::new(crate::i18n::t("\u{E3D0} Voltar a transmitir")).strong().color(on(pal().live))).fill(pal().live))
-                            .on_hover_text(crate::i18n::t("Desliga o modo privacidade (Ctrl+F9)"))
-                            .clicked()
-                        {
-                            host::set_privacy(false);
-                        }
-                    } else if ui
-                        .button(crate::i18n::t("\u{E224} Modo privacidade"))
-                        .on_hover_text(crate::i18n::t("Os espectadores veem \"Volto já\" em vez da sua tela, sem som, até você voltar. Atalho: Ctrl+F9 (funciona dentro do jogo)."))
-                        .clicked()
-                    {
-                        host::set_privacy(true);
-                    }
-                    let rec_label = match &st.recording {
-                        Some((t, _)) => {
-                            let s = t.elapsed().as_secs();
-                            crate::tr!("\u{E46C} Parar gravação ({:02}:{:02})", "\u{E46C} Stop recording ({:02}:{:02})", s / 60, s % 60)
-                        }
-                        None => crate::i18n::t("\u{E3EE} Gravar").to_string(),
-                    };
-                    if ui
-                        .button(rec_label)
-                        .on_hover_text(crate::i18n::t("Grava em MP4 exatamente o que os espectadores recebem, sem pesar mais na placa de vídeo. Arquivos em Vídeos\\GameStream."))
-                        .clicked()
-                    {
-                        host::toggle_record();
-                    }
-                    let replay_on = crate::settings::replay();
-                    if ui
-                        .add_enabled(replay_on, egui::Button::new(crate::i18n::t("\u{E248} Salvar replay (30 s)")))
-                        .on_hover_text(crate::i18n::t("Salva os últimos 30 segundos da transmissão. Atalho: Ctrl+F10 (funciona dentro do jogo)."))
-                        .clicked()
-                    {
-                        host::save_replay();
-                    }
-                });
+            // Ações rápidas.
+            ui.horizontal_wrapped(|ui| {
                 if st.privacy {
-                    ui.label(RichText::new(crate::i18n::t("\u{E224} Modo privacidade ligado: os espectadores veem \"Volto já\" (sem imagem e sem som).")).strong().color(pal().live));
-                }
-                if st.recording.is_some() {
-                    dot_label(ui, RichText::new(crate::i18n::t("Gravando")).small(), pal().live);
-                }
-                ui.horizontal(|ui| {
-                    let mut replay_on = crate::settings::replay();
                     if ui
-                        .checkbox(&mut replay_on, crate::i18n::t("Replay instantâneo"))
-                        .on_hover_text(crate::i18n::t("Guarda sempre os últimos 30 segundos na memória (cerca de 80 MB a 20 Mbps) para salvar uma jogada na hora."))
-                        .changed()
+                        .add(egui::Button::new(RichText::new(crate::i18n::t("\u{E3D0} Voltar a transmitir")).strong().color(on(pal().live))).fill(pal().live))
+                        .on_hover_text(crate::i18n::t("Desliga o modo privacidade (Ctrl+F9)"))
+                        .clicked()
                     {
-                        crate::settings::set_replay(replay_on);
+                        host::set_privacy(false);
                     }
-                    if replay_on && st.replay_secs > 0 {
-                        hint(ui, &crate::tr!("{} s guardados", "{} s stored", st.replay_secs));
+                } else if ui
+                    .button(crate::i18n::t("\u{E224} Modo privacidade"))
+                    .on_hover_text(crate::i18n::t("Os espectadores veem \"Volto já\" em vez da sua tela, sem som, até você voltar. Atalho: Ctrl+F9 (funciona dentro do jogo)."))
+                    .clicked()
+                {
+                    host::set_privacy(true);
+                }
+                let rec_label = match &st.recording {
+                    Some((t, _)) => {
+                        let s = t.elapsed().as_secs();
+                        crate::tr!("\u{E46C} Parar gravação ({:02}:{:02})", "\u{E46C} Stop recording ({:02}:{:02})", s / 60, s % 60)
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button(crate::i18n::t("\u{E24A} Trocar pasta"))
-                            .on_hover_text(crate::i18n::t("Escolhe onde salvar as gravações e os replays"))
-                            .clicked()
-                        {
-                            let pick = rfd::FileDialog::new()
-                                .set_title(crate::i18n::t("Onde salvar as gravações e os replays"))
-                                .set_directory(crate::record::display_dir())
-                                .pick_folder();
-                            if let Some(d) = pick {
-                                let d = d.display().to_string();
-                                state::log(crate::tr!("[gravação] vídeos serão salvos em {d}", "[recording] videos will be saved to {d}"));
-                                crate::settings::set_videos_dir(Some(d));
-                            }
-                        }
-                        if ui.small_button(crate::i18n::t("\u{E256} Abrir pasta")).clicked() {
-                            let dir = crate::record::videos_dir();
-                            let _ = std::fs::create_dir_all(&dir);
-                            let target = st.last_saved.clone().filter(|p| std::path::Path::new(p).exists());
-                            let _ = match target {
-                                Some(p) => std::process::Command::new("explorer").arg(format!("/select,{p}")).spawn(),
-                                None => std::process::Command::new("explorer").arg(&dir).spawn(),
-                            };
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    hint(ui, &crate::tr!("Salvando em: {}", "Saving to: {}", crate::record::display_dir().display()));
-                    if crate::settings::videos_dir().is_some()
-                        && ui.small_button(crate::i18n::t("Usar a pasta padrão")).on_hover_text(crate::i18n::t("Volta a salvar em Vídeos\\GameStream")).clicked()
+                    None => crate::i18n::t("\u{E3EE} Gravar").to_string(),
+                };
+                if ui
+                    .button(rec_label)
+                    .on_hover_text(crate::i18n::t("Grava em MP4 exatamente o que os espectadores recebem, sem pesar mais na placa de vídeo. Arquivos em Vídeos\\GameStream."))
+                    .clicked()
+                {
+                    host::toggle_record();
+                }
+                if ui
+                    .add_enabled(crate::settings::replay(), egui::Button::new(crate::i18n::t("\u{E248} Salvar replay (30 s)")))
+                    .on_hover_text(crate::i18n::t("Salva os últimos 30 segundos da transmissão. Atalho: Ctrl+F10 (funciona dentro do jogo)."))
+                    .clicked()
+                {
+                    host::save_replay();
+                }
+                if st.room.is_some() {
+                    let left = st.called.filter(|(_, n, _)| *n >= 0).map(|(t, ..)| 240 - t.elapsed().as_secs() as i64).filter(|s| *s > 0);
+                    let label = match left {
+                        Some(s) => crate::tr!("\u{E324} Chamar amigos ({}:{:02})", "\u{E324} Call friends ({}:{:02})", s / 60, s % 60),
+                        None => crate::tr!("\u{E324} Chamar amigos", "\u{E324} Call friends"),
+                    };
+                    if ui
+                        .add_enabled(st.room_online && left.is_none(), egui::Button::new(label))
+                        .on_hover_text(crate::tr!(
+                            "Mostra um aviso \"está te chamando\" para quem já te assistiu e está com o GameStream aberto agora (no máximo a cada 4 minutos).",
+                            "Shows an \"is calling you\" popup to people who have watched you and have GameStream open now (at most every 4 minutes)."
+                        ))
+                        .clicked()
                     {
-                        crate::settings::set_videos_dir(None);
+                        crate::room::call_friends();
                     }
-                });
-                hint(ui, crate::i18n::t("Atalhos durante o jogo: Ctrl+F9 = modo privacidade · Ctrl+F10 = salvar replay."));
+                }
+                let label = if st.preview_open { crate::i18n::t("\u{E224}  Ocultar pré-visualização") } else { crate::i18n::t("\u{E220}  Exibir pré-visualização") };
+                if ui.button(label).clicked() {
+                    self.preview = !st.preview_open;
+                    host::set_preview(self.preview);
+                }
             });
 
-            // Quem consegue assistir: avisa quando só quem tem IPv6 (ou VPN/rede local) consegue entrar.
-            if st.reach_level > 0 || st.blocked_tries > 0 {
-                card(ui, crate::i18n::t("\u{E0F2} Quem consegue te assistir"), |ui| {
-                    let warn = warn_color();
-                    let text = match st.reach_level {
-                        1 => crate::i18n::t("\u{E4E0} Só quem tem IPv6 consegue te assistir agora. Amigos sem IPv6 ficam em \"tempo de conexão esgotado\"."),
-                        2 => crate::i18n::t("\u{E4E0} Só quem está na mesma VPN (Tailscale) consegue te assistir."),
-                        3 => crate::i18n::t("\u{E4E0} Só quem está na sua rede local consegue te assistir."),
-                        _ => crate::i18n::t("Todos conseguem te assistir."),
-                    };
-                    ui.label(RichText::new(text).strong().color(warn));
-                    if st.blocked_tries > 0 {
-                        ui.label(RichText::new(crate::tr!(
-                            "{} tentativa(s) de entrar sem caminho até você (a internet da pessoa não tem IPv6).",
-                            "{} attempt(s) to join with no path to you (their internet has no IPv6).",
-                            st.blocked_tries
-                        )).color(warn));
+            // Código da sala (para mandar aos amigos), sempre à mão.
+            if let Some(room) = &st.room {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(crate::i18n::t("Código da sala")).small().color(pal().muted));
+                    ui.label(RichText::new(room).font(semibold(17.0)).monospace().color(pal().accent));
+                    if ui.small_button("\u{E1CA}").on_hover_text(crate::i18n::t("Copiar código da sala")).clicked() {
+                        ui.output_mut(|o| o.copied_text = room.clone());
                     }
-                    if st.cgnat {
-                        hint(ui, crate::i18n::t("Sua operadora usa CGNAT (IPv4 compartilhado): abrir porta não resolve. Peça um IPv4 público à operadora, ou usem IPv6 ou o Tailscale."));
-                    } else {
-                        ui.label(RichText::new(crate::i18n::t("Para liberar para todos (ligar o UPnP no modem):")).strong());
-                        let gw = st.gateway.clone().unwrap_or_else(|| "192.168.0.1".into());
-                        hint(ui, &crate::tr!(
-                            "1. Abra http://{gw} no navegador e entre com o usuário e a senha da etiqueta do modem.\n2. Procure \"UPnP\" (em Rede, Avançado ou NAT) e ative.\n3. Pare e comece a transmissão de novo: o GameStream abre a porta sozinho.\nSem UPnP no modem: crie um redirecionamento da porta UDP 9000 para este PC.",
-                            "1. Open http://{gw} in the browser and sign in with the username and password on the router's label.\n2. Look for \"UPnP\" (under Network, Advanced or NAT) and turn it on.\n3. Stop and start the stream again: GameStream opens the port by itself.\nNo UPnP on the router: forward UDP port 9000 to this PC."
-                        ));
-                        if ui.button(crate::tr!("\u{E288} Abrir a página do modem ({gw})", "\u{E288} Open the router page ({gw})")).clicked() {
-                            let _ = std::process::Command::new("explorer").arg(format!("http://{gw}")).spawn();
-                        }
-                    }
-                    hint(ui, crate::i18n::t("Outras saídas: o amigo ativa o IPv6 no modem ou pede para a operadora (ele confere em test-ipv6.com), ou vocês dois usam o Tailscale (gratuito)."));
-                });
-            }
-
-            if st.room.is_some() {
-                let title = &mut self.stream_title;
-                card(ui, &crate::tr!("\u{E324} Amigos", "\u{E324} Friends"), |ui| {
-                    let nick = crate::settings::nick();
-                    let seen = match &st.activity {
-                        Some(a) if a.kind == "game" => crate::tr!("{} está jogando {}", "{} is playing {}", nick, a.text),
-                        Some(a) => crate::tr!("{} está ao vivo: \"{}\"", "{} is live: \"{}\"", nick, a.text),
-                        None => crate::tr!("{} está ao vivo", "{} is live", nick),
-                    };
-                    ui.label(RichText::new(crate::tr!("Quem já te assistiu vê: {}", "People who watched you see: {}", seen)).color(pal().muted));
-                    title_field(ui, title, "title_live");
-                    ui.horizontal(|ui| {
-                        // No máximo a cada 4 minutos (o servidor também confere).
-                        let left = st
-                            .called
-                            .filter(|(_, n, _)| *n >= 0)
-                            .map(|(t, ..)| 240 - t.elapsed().as_secs() as i64)
-                            .filter(|s| *s > 0);
-                        let can = st.room_online && left.is_none();
+                    if let Some(link) = crate::room::parse_code(room).and_then(|c| crate::link::web_link(&c)) {
                         if ui
-                            .add_enabled(can, egui::Button::new(RichText::new(crate::tr!("\u{E324} Chamar amigos", "\u{E324} Call friends")).strong()))
+                            .small_button(crate::i18n::t("\u{E2E2} Copiar link"))
                             .on_hover_text(crate::tr!(
-                                "Mostra um aviso \"{} está te chamando\" para quem já te assistiu e está com o GameStream aberto agora (no máximo a cada 4 minutos).",
-                                "Shows a \"{} is calling you\" popup to people who have watched you and have GameStream open now (at most every 4 minutes).",
-                                nick
+                                "Quem clicar no link entra direto na sala (com o GameStream instalado):\n{link}",
+                                "Whoever clicks the link joins the room directly (with GameStream installed):\n{link}"
                             ))
                             .clicked()
                         {
-                            crate::room::call_friends();
+                            ui.output_mut(|o| o.copied_text = link.clone());
+                            state::log(crate::tr!("Link copiado: {link}", "Link copied: {link}"));
                         }
-                        match st.called {
-                            Some((t, n, _)) if n >= 0 && t.elapsed() < Duration::from_secs(600) => {
-                                let txt = if n == 0 {
-                                    crate::tr!("Ninguém com o GameStream aberto agora.", "Nobody has GameStream open right now.")
-                                } else {
-                                    crate::tr!("Chamado enviado para {} amigo(s).", "Call sent to {} friend(s).", n)
-                                };
-                                ui.label(RichText::new(txt).small().color(pal().muted));
-                            }
-                            Some((t, _, wait)) if t.elapsed() < Duration::from_secs(wait as u64) => {
-                                ui.label(RichText::new(crate::tr!("Espere um pouco para chamar de novo.", "Wait a bit to call again.")).small().color(pal().muted));
-                            }
-                            _ => {}
-                        }
-                        if let Some(s) = left {
-                            ui.label(RichText::new(crate::tr!("(de novo em {}:{:02})", "(again in {}:{:02})", s / 60, s % 60)).small().color(pal().muted));
-                        }
-                    });
+                    }
+                    let (txt, col) = if st.room_online { (crate::i18n::t("online"), pal().ok) } else { (crate::i18n::t("conectando ao servidor..."), warn_color()) };
+                    ui.label(RichText::new(txt).small().color(col));
                 });
             }
 
-            card(ui, crate::i18n::t("Convite"), |ui| {
-                if let Some(room) = &st.room {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(crate::i18n::t("Código da sala")).color(pal().muted));
-                        ui.label(RichText::new(room).size(26.0).strong().monospace().color(pal().accent));
-                        if ui.small_button("\u{E1CA}").on_hover_text(crate::i18n::t("Copiar código da sala")).clicked() {
-                            ui.output_mut(|o| o.copied_text = room.clone());
-                        }
-                        if let Some(link) = crate::room::parse_code(room).and_then(|c| crate::link::web_link(&c)) {
-                            if ui
-                                .small_button(crate::i18n::t("\u{E2E2} Copiar link"))
-                                .on_hover_text(crate::tr!(
-                                    "Quem clicar no link entra direto na sala (com o GameStream instalado):\n{link}",
-                                    "Whoever clicks the link joins the room directly (with GameStream installed):\n{link}"
-                                ))
-                                .clicked()
-                            {
-                                ui.output_mut(|o| o.copied_text = link.clone());
-                                state::log(crate::tr!("Link copiado: {link}", "Link copied: {link}"));
-                            }
-                        }
-                        let (txt, col) = if st.room_online {
-                            (crate::i18n::t("online"), pal().ok)
-                        } else {
-                            (crate::i18n::t("conectando ao servidor..."), warn_color())
-                        };
-                        ui.label(RichText::new(txt).small().color(col));
-                    });
-                    hint(ui, crate::i18n::t("Espectadores podem digitar o código da sala ou colar o convite completo; a conexão é liberada automaticamente."));
-                    ui.add_space(4.0);
+            // Avisos que pedem atenção (com atalho para a aba certa).
+            let warn = warn_color();
+            if st.privacy {
+                ui.label(RichText::new(crate::i18n::t("\u{E224} Modo privacidade ligado: os espectadores veem \"Volto já\" (sem imagem e sem som).")).strong().color(pal().live));
+            }
+            if st.recording.is_some() {
+                dot_label(ui, RichText::new(crate::i18n::t("Gravando")).small(), pal().live);
+            }
+            if !st.pending.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(crate::tr!("\u{E2B2} {} pessoa(s) na sala de espera", "\u{E2B2} {} person(s) in the waiting room", st.pending.len())).strong().color(warn));
+                    if self.host_sub != 0 && ui.small_button(crate::tr!("Ver", "View")).clicked() {
+                        self.host_sub = 0;
+                    }
+                });
+            }
+            if let Some(v) = st.viewers.iter().find(|v| v.wants != 0 && v.granted == 0) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(crate::tr!("\u{E26E} {} pediu para jogar", "\u{E26E} {} asked to play", v.name)).strong().color(warn));
+                    if self.host_sub != 0 && ui.small_button(crate::tr!("Ver", "View")).clicked() {
+                        self.host_sub = 0;
+                    }
+                });
+            }
+            if st.reach_level > 0 || st.blocked_tries > 0 {
+                ui.horizontal(|ui| {
+                    let text = match st.reach_level {
+                        1 => crate::tr!("\u{E4E0} Só quem tem IPv6 consegue te assistir agora.", "\u{E4E0} Only people with IPv6 can watch you right now."),
+                        2 => crate::tr!("\u{E4E0} Só quem está na mesma VPN consegue te assistir.", "\u{E4E0} Only people on the same VPN can watch you."),
+                        3 => crate::tr!("\u{E4E0} Só quem está na sua rede local consegue te assistir.", "\u{E4E0} Only people on your local network can watch you."),
+                        _ => crate::tr!("\u{E4E0} Alguém tentou entrar e não conseguiu.", "\u{E4E0} Someone tried to join and couldn't."),
+                    };
+                    ui.label(RichText::new(text).color(warn));
+                    if self.host_sub != 2 && ui.small_button(crate::tr!("Como resolver", "How to fix")).clicked() {
+                        self.host_sub = 2;
+                    }
+                });
+            }
+            if let Some(f) = &st.follow {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(f).small().color(pal().accent));
+                    if ui.small_button(crate::i18n::t("Desligar")).on_hover_text(crate::i18n::t("Para de trocar sozinho entre o launcher e o jogo")).clicked() {
+                        self.follow_game = false;
+                        host::set_follow(false);
+                    }
+                });
+            } else if self.src_kind == SrcKind::Window && !self.follow_game {
+                if ui.small_button(crate::i18n::t("\u{E26E} Seguir o jogo")).on_hover_text(crate::i18n::t("Quando o launcher abrir o jogo, a transmissão troca sozinha (e volta quando o jogo fechar)")).clicked() {
+                    self.follow_game = true;
+                    host::set_follow(true);
                 }
-                // O convite completo (GS-...) só é necessário sem o servidor de salas: com ele no ar,
-                // o código da sala e o link já entregam esse convite automaticamente.
-                if !st.room_online {
-                    if st.room.is_some() {
-                        hint(ui, crate::i18n::t("Sem o servidor de salas no momento: envie o convite completo."));
-                    }
-                    if ui
-                        .add(egui::Button::new(RichText::new(crate::i18n::t("\u{E1CA}  Copiar convite")).strong().color(on(pal().accent))).fill(pal().accent))
-                        .clicked()
-                    {
-                        if let Some(code) = &st.invite {
-                            ui.output_mut(|o| o.copied_text = code.clone());
-                            state::log(crate::i18n::t("Convite copiado."));
-                        }
-                    }
-                }
-                ui.label(crate::tr!("\u{E2FA} Código de segurança: {}", "\u{E2FA} Security code: {}", st.security_code))
-                    .on_hover_text(crate::i18n::t("Os espectadores verão este mesmo código. Um código diferente indica interceptação da conexão."));
-                egui::CollapsingHeader::new(crate::i18n::t("Endereços de conexão")).show(ui, |ui| {
-                    for r in &st.reach {
-                        hint(ui, r);
-                    }
-                    if st.room_online {
-                        if ui
-                            .small_button(crate::i18n::t("\u{E1CA} Copiar convite completo"))
-                            .on_hover_text(crate::i18n::t("Só é necessário se o servidor de salas sair do ar: quem colar o convite completo entra sem ele."))
-                            .clicked()
-                        {
-                            if let Some(code) = &st.invite {
-                                ui.output_mut(|o| o.copied_text = code.clone());
-                                state::log(crate::i18n::t("Convite copiado."));
-                            }
+            }
+            if st.paused {
+                ui.label(
+                    RichText::new(crate::i18n::t("\u{E39E} Ninguém assistindo: a codificação está pausada para poupar a placa de vídeo. Volta sozinha quando alguém entrar."))
+                        .small()
+                        .color(pal().muted),
+                );
+            }
+        });
+
+        // ---- Abas: espectadores, chat, convite e ajustes ----
+        let unread = unread_chat(&st.chat, "h", &self.host_chat_seen);
+        let waiting = st.pending.len() + st.viewers.iter().filter(|v| v.wants != 0 && v.granted == 0).count();
+        let hs = self.host_sub;
+        sub_tabs(
+            ui,
+            &mut self.host_sub,
+            &[
+                (crate::tr!("\u{E4D6} Espectadores ({})", "\u{E4D6} Viewers ({})", st.viewers.len()), waiting),
+                ("\u{E17C} Chat".to_string(), if hs == 1 { 0 } else { unread }),
+                (crate::tr!("\u{E2E2} Convite", "\u{E2E2} Invite"), 0),
+                (crate::tr!("\u{E434} Ajustes", "\u{E434} Settings"), 0),
+            ],
+        );
+        if self.host_sub == 1 {
+            self.host_chat_seen = chat_tail(&st.chat);
+        }
+
+        match self.host_sub {
+            0 => self.host_viewers_tab(ui, st),
+            1 => {
+                card(ui, "", |ui| {
+                    if let Some(msg) = chat_box(ui, &mut self.avatars, "h", &st.chat, &st.avatars, &mut self.chat_input) {
+                        match msg.strip_prefix("react:") {
+                            Some(r) => host::send_react(r),
+                            None => host::send_chat(&msg),
                         }
                     }
                 });
-            });
+            }
+            2 => self.host_invite_tab(ui, st),
+            _ => self.host_settings_tab(ui, st),
+        }
+    }
 
-            // Com o servidor de salas no ar a liberação é automática; o código de resposta (GS-R-...)
-            // só existe para quem entrou colando o convite completo.
-            if !st.room_online { card(ui, crate::i18n::t("Liberar espectador"), |ui| {
+    /// Aba "Espectadores": sala de espera e quem está assistindo.
+    fn host_viewers_tab(&mut self, ui: &mut egui::Ui, st: &state::HostStatus) {
+        if !st.pending.is_empty() {
+            card(ui, crate::i18n::t("Sala de espera"), |ui| {
+                for (id, who) in &st.pending {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("\u{E2B2}  {who}"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(crate::i18n::t("Recusar")).clicked() {
+                                host::decide(*id, false);
+                            }
+                            if ui
+                                .add(egui::Button::new(RichText::new(crate::i18n::t("Aprovar")).strong().color(on(pal().ok))).fill(pal().ok))
+                                .on_hover_text(crate::i18n::t("Fica lembrado: nas próximas transmissões, esta pessoa entra direto"))
+                                .clicked()
+                            {
+                                host::decide(*id, true);
+                            }
+                        });
+                    });
+                }
+            });
+        }
+
+        let avatars = &mut self.avatars;
+        card(ui, "", |ui| {
+            if st.preview_open {
+                ui.label(RichText::new(crate::i18n::t("\u{E32E}  Pré-visualização local (sem áudio)")).color(pal().muted));
+            }
+            if st.low_active {
+                ui.label(
+                    RichText::new(crate::tr!(
+                        "\u{E9C0} Versão leve ativa (720p, 30 FPS, {} Mbps) para quem tem a conexão mais fraca",
+                        "\u{E9C0} Light version active (720p, 30 FPS, {} Mbps) for weaker connections",
+                        st.low_bitrate
+                    ))
+                    .small()
+                    .color(pal().muted),
+                );
+            }
+            if st.viewers.is_empty() {
+                hint(ui, &crate::tr!(
+                    "Ninguém assistindo ainda. Mande o código da sala (acima) para os amigos ou use \"Chamar amigos\".",
+                    "Nobody watching yet. Send the room code (above) to your friends or use \"Call friends\"."
+                ));
+            }
+            let warn = warn_color();
+            for v in &st.viewers {
+                egui::Frame::none().fill(pal().input).rounding(pal().radius * 0.8).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let tex = avatars.get(ui.ctx(), &format!("h:{}", v.id), st.avatars.get(&v.id));
+                        avatar_circle(ui, tex.as_ref(), &v.name, 34.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&v.name).font(semibold(14.5)));
+                                if v.name != v.ip {
+                                    ui.label(RichText::new(&v.ip).small().color(pal().muted));
+                                }
+                                if v.low {
+                                    ui.label(RichText::new(crate::i18n::t("\u{E9C0} versão leve")).small().color(warn)).on_hover_text(crate::i18n::t(
+                                        "A conexão dele está mais fraca que a dos outros: ele recebe uma versão mais leve (720p, 30 FPS) e os outros continuam na qualidade normal. Volta sozinho quando a conexão melhorar.",
+                                    ));
+                                }
+                                if v.version.is_empty() {
+                                    ui.label(RichText::new(crate::i18n::t("versão antiga")).small().color(warn))
+                                        .on_hover_text(crate::i18n::t("Sem chat, lista da sala e jogar junto. Peça para ele abrir o GameStream de novo para atualizar."));
+                                } else if v.version != crate::updater::VERSION {
+                                    ui.label(RichText::new(format!("v{}", v.version)).small().color(pal().muted));
+                                }
+                            });
+                            let loss_col = if v.loss >= 2.0 { warn } else { pal().muted };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("ping {} ms", v.ping_ms)).small().color(pal().muted));
+                                ui.label(RichText::new(crate::tr!("perda {:.1}%", "loss {:.1}%", v.loss)).small().color(loss_col));
+                                ui.label(RichText::new(format!("{:.1} Mbps", v.mbps)).small().color(pal().muted));
+                            });
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button(crate::i18n::t("Remover"))
+                                .on_hover_text(crate::i18n::t("Desconecta, bloqueia até o fim da transmissão e esquece a aprovação (volta a passar pela sala de espera)"))
+                                .clicked()
+                            {
+                                host::kick(&v.key);
+                            }
+                            if v.granted != 0 {
+                                if ui.small_button(crate::i18n::t("Revogar controle")).clicked() {
+                                    host::set_control(&v.key, 0);
+                                }
+                            } else if v.wants != 0 {
+                                if ui
+                                    .add(egui::Button::new(RichText::new(crate::i18n::t("Permitir")).strong().color(on(pal().ok))).fill(pal().ok))
+                                    .on_hover_text(crate::i18n::t("Deixa este espectador jogar no seu PC com o que ele pediu"))
+                                    .clicked()
+                                {
+                                    host::set_control(&v.key, v.wants);
+                                }
+                            }
+                        });
+                    });
+                    if v.granted != 0 {
+                        ui.label(RichText::new(crate::tr!("\u{E26E} Jogando com: {}", "\u{E26E} Playing with: {}", crate::control::ctl_desc(v.granted))).small().color(pal().ok));
+                    } else if v.wants != 0 {
+                        ui.label(RichText::new(crate::tr!("\u{E26E} Pediu para jogar ({})", "\u{E26E} Asked to play ({})", crate::control::ctl_desc(v.wants))).small().color(warn));
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            if st.viewers.iter().any(|v| v.granted != 0) {
+                if ui.button(crate::i18n::t("\u{E3DE}  Revogar o controle de todos")).clicked() {
+                    host::revoke_all_control();
+                }
+                hint(ui, crate::i18n::t("Quem joga usa o seu PC: teclado e mouse dele são enviados ao jogo em primeiro plano. Revogue a qualquer momento."));
+            }
+        });
+    }
+
+    /// Aba "Convite": como as pessoas entram, o que os amigos veem e quem consegue assistir.
+    fn host_invite_tab(&mut self, ui: &mut egui::Ui, st: &state::HostStatus) {
+        if st.room.is_some() {
+            let title = &mut self.stream_title;
+            card(ui, &crate::tr!("\u{E324} Amigos", "\u{E324} Friends"), |ui| {
+                let nick = crate::settings::nick();
+                let seen = match &st.activity {
+                    Some(a) if a.kind == "game" => crate::tr!("{} está jogando {}", "{} is playing {}", nick, a.text),
+                    Some(a) => crate::tr!("{} está ao vivo: \"{}\"", "{} is live: \"{}\"", nick, a.text),
+                    None => crate::tr!("{} está ao vivo", "{} is live", nick),
+                };
+                ui.label(RichText::new(crate::tr!("Quem já te assistiu vê: {}", "People who watched you see: {}", seen)).color(pal().muted));
+                title_field(ui, title, "title_live");
+                match st.called {
+                    Some((t, n, _)) if n >= 0 && t.elapsed() < Duration::from_secs(600) => {
+                        let txt = if n == 0 {
+                            crate::tr!("Último chamado: ninguém com o GameStream aberto.", "Last call: nobody had GameStream open.")
+                        } else {
+                            crate::tr!("Último chamado: enviado para {} amigo(s).", "Last call: sent to {} friend(s).", n)
+                        };
+                        hint(ui, &txt);
+                    }
+                    _ => {}
+                }
+            });
+        }
+
+        card(ui, crate::i18n::t("Convite"), |ui| {
+            if st.room.is_some() {
+                hint(ui, crate::i18n::t("Espectadores podem digitar o código da sala ou colar o convite completo; a conexão é liberada automaticamente."));
+            }
+            // O convite completo (GS-...) só é necessário sem o servidor de salas: com ele no ar,
+            // o código da sala e o link já entregam esse convite automaticamente.
+            if !st.room_online {
+                if st.room.is_some() {
+                    hint(ui, crate::i18n::t("Sem o servidor de salas no momento: envie o convite completo."));
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new(crate::i18n::t("\u{E1CA}  Copiar convite")).strong().color(on(pal().accent))).fill(pal().accent))
+                    .clicked()
+                {
+                    if let Some(code) = &st.invite {
+                        ui.output_mut(|o| o.copied_text = code.clone());
+                        state::log(crate::i18n::t("Convite copiado."));
+                    }
+                }
+            }
+            ui.label(crate::tr!("\u{E2FA} Código de segurança: {}", "\u{E2FA} Security code: {}", st.security_code))
+                .on_hover_text(crate::i18n::t("Os espectadores verão este mesmo código. Um código diferente indica interceptação da conexão."));
+            egui::CollapsingHeader::new(crate::i18n::t("Endereços de conexão")).show(ui, |ui| {
+                for r in &st.reach {
+                    hint(ui, r);
+                }
+                if st.room_online
+                    && ui
+                        .small_button(crate::i18n::t("\u{E1CA} Copiar convite completo"))
+                        .on_hover_text(crate::i18n::t("Só é necessário se o servidor de salas sair do ar: quem colar o convite completo entra sem ele."))
+                        .clicked()
+                {
+                    if let Some(code) = &st.invite {
+                        ui.output_mut(|o| o.copied_text = code.clone());
+                        state::log(crate::i18n::t("Convite copiado."));
+                    }
+                }
+            });
+        });
+
+        // Quem consegue assistir: avisa quando só quem tem IPv6 (ou VPN/rede local) consegue entrar.
+        if st.reach_level > 0 || st.blocked_tries > 0 {
+            card(ui, crate::i18n::t("\u{E0F2} Quem consegue te assistir"), |ui| {
+                let warn = warn_color();
+                let text = match st.reach_level {
+                    1 => crate::i18n::t("\u{E4E0} Só quem tem IPv6 consegue te assistir agora. Amigos sem IPv6 ficam em \"tempo de conexão esgotado\"."),
+                    2 => crate::i18n::t("\u{E4E0} Só quem está na mesma VPN (Tailscale) consegue te assistir."),
+                    3 => crate::i18n::t("\u{E4E0} Só quem está na sua rede local consegue te assistir."),
+                    _ => crate::i18n::t("Todos conseguem te assistir."),
+                };
+                ui.label(RichText::new(text).strong().color(warn));
+                if st.blocked_tries > 0 {
+                    ui.label(RichText::new(crate::tr!(
+                        "{} tentativa(s) de entrar sem caminho até você (a internet da pessoa não tem IPv6).",
+                        "{} attempt(s) to join with no path to you (their internet has no IPv6).",
+                        st.blocked_tries
+                    ))
+                    .color(warn));
+                }
+                if st.cgnat {
+                    hint(ui, crate::i18n::t("Sua operadora usa CGNAT (IPv4 compartilhado): abrir porta não resolve. Peça um IPv4 público à operadora, ou usem IPv6 ou o Tailscale."));
+                } else {
+                    ui.label(RichText::new(crate::i18n::t("Para liberar para todos (ligar o UPnP no modem):")).strong());
+                    let gw = st.gateway.clone().unwrap_or_else(|| "192.168.0.1".into());
+                    hint(ui, &crate::tr!(
+                        "1. Abra http://{gw} no navegador e entre com o usuário e a senha da etiqueta do modem.\n2. Procure \"UPnP\" (em Rede, Avançado ou NAT) e ative.\n3. Pare e comece a transmissão de novo: o GameStream abre a porta sozinho.\nSem UPnP no modem: crie um redirecionamento da porta UDP 9000 para este PC.",
+                        "1. Open http://{gw} in the browser and sign in with the username and password on the router's label.\n2. Look for \"UPnP\" (under Network, Advanced or NAT) and turn it on.\n3. Stop and start the stream again: GameStream opens the port by itself.\nNo UPnP on the router: forward UDP port 9000 to this PC."
+                    ));
+                    if ui.button(crate::tr!("\u{E288} Abrir a página do modem ({gw})", "\u{E288} Open the router page ({gw})")).clicked() {
+                        let _ = std::process::Command::new("explorer").arg(format!("http://{gw}")).spawn();
+                    }
+                }
+                hint(ui, crate::i18n::t("Outras saídas: o amigo ativa o IPv6 no modem ou pede para a operadora (ele confere em test-ipv6.com), ou vocês dois usam o Tailscale (gratuito)."));
+            });
+        }
+
+        // Com o servidor de salas no ar a liberação é automática; o código de resposta (GS-R-...)
+        // só existe para quem entrou colando o convite completo.
+        if !st.room_online {
+            card(ui, crate::i18n::t("Liberar espectador"), |ui| {
                 hint(
                     ui,
                     crate::i18n::t("Se um espectador não conseguir conectar, ele receberá um código de resposta (GS-R-...). Cole o código aqui para liberar a conexão através do firewall do seu roteador."),
                 );
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.reply_input)
-                            .hint_text("GS-R-...")
-                            .desired_width(ui.available_width() - 90.0),
-                    );
+                    ui.add(egui::TextEdit::singleline(&mut self.reply_input).hint_text("GS-R-...").desired_width(ui.available_width() - 90.0));
                     if ui.add_enabled(!self.reply_input.trim().is_empty(), egui::Button::new(crate::i18n::t("Liberar"))).clicked() {
                         self.reply_msg = Some(match host::release_viewer(&self.reply_input) {
                             Ok(_) => {
@@ -1481,141 +1660,76 @@ impl App {
                     let col = if *ok { pal().ok } else { warn_color() };
                     ui.label(RichText::new(msg).small().color(col));
                 }
-            }); }
-
-            if !st.pending.is_empty() {
-                card(ui, crate::i18n::t("Sala de espera"), |ui| {
-                    for (id, who) in &st.pending {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("\u{E2B2}  {who}"));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button(crate::i18n::t("Recusar")).clicked() {
-                                    host::decide(*id, false);
-                                }
-                                if ui
-                                    .add(egui::Button::new(RichText::new(crate::i18n::t("Aprovar")).strong().color(on(pal().ok))).fill(pal().ok))
-                                    .on_hover_text(crate::i18n::t("Fica lembrado: nas próximas transmissões, esta pessoa entra direto"))
-                                    .clicked()
-                                {
-                                    host::decide(*id, true);
-                                }
-                            });
-                        });
-                    }
-                });
-            }
-
-            let avatars = &mut self.avatars;
-            card(ui, crate::i18n::t("Espectadores conectados"), |ui| {
-                if st.preview_open {
-                    ui.label(RichText::new(crate::i18n::t("\u{E32E}  Pré-visualização local (sem áudio)")).color(pal().muted));
-                }
-                if st.low_active {
-                    ui.label(
-                        RichText::new(crate::tr!(
-                            "\u{E9C0} Versão leve ativa (720p, 30 FPS, {} Mbps) para quem tem a conexão mais fraca",
-                            "\u{E9C0} Light version active (720p, 30 FPS, {} Mbps) for weaker connections",
-                            st.low_bitrate
-                        ))
-                        .small()
-                        .color(pal().muted),
-                    );
-                }
-                if st.viewers.is_empty() {
-                    hint(ui, crate::i18n::t("Nenhum espectador conectado. Compartilhe o convite e a senha."));
-                }
-                let warn = warn_color();
-                for v in &st.viewers {
-                    egui::Frame::none().fill(pal().input).rounding(pal().radius * 0.8).inner_margin(8.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let tex = avatars.get(ui.ctx(), &format!("h:{}", v.id), st.avatars.get(&v.id));
-                            avatar_circle(ui, tex.as_ref(), &v.name, 34.0);
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&v.name).strong());
-                                    if v.name != v.ip {
-                                        ui.label(RichText::new(&v.ip).small().color(pal().muted));
-                                    }
-                                    if v.low {
-                                        ui.label(RichText::new(crate::i18n::t("\u{E9C0} versão leve")).small().color(warn)).on_hover_text(crate::i18n::t(
-                                            "A conexão dele está mais fraca que a dos outros: ele recebe uma versão mais leve (720p, 30 FPS) e os outros continuam na qualidade normal. Volta sozinho quando a conexão melhorar.",
-                                        ));
-                                    }
-                                    if v.version.is_empty() {
-                                        ui.label(RichText::new(crate::i18n::t("versão antiga")).small().color(warn))
-                                            .on_hover_text(crate::i18n::t("Sem chat, lista da sala e jogar junto. Peça para ele abrir o GameStream de novo para atualizar."));
-                                    } else if v.version != crate::updater::VERSION {
-                                        ui.label(RichText::new(format!("v{}", v.version)).small().color(pal().muted));
-                                    }
-                                });
-                                let loss_col = if v.loss >= 2.0 { warn } else { pal().muted };
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("ping {} ms", v.ping_ms)).small().color(pal().muted));
-                                    ui.label(RichText::new(crate::tr!("perda {:.1}%", "loss {:.1}%", v.loss)).small().color(loss_col));
-                                    ui.label(RichText::new(format!("{:.1} Mbps", v.mbps)).small().color(pal().muted));
-                                });
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .small_button(crate::i18n::t("Remover"))
-                                    .on_hover_text(crate::i18n::t("Desconecta, bloqueia até o fim da transmissão e esquece a aprovação (volta a passar pela sala de espera)"))
-                                    .clicked()
-                                {
-                                    host::kick(&v.key);
-                                }
-                                if v.granted != 0 {
-                                    if ui.small_button(crate::i18n::t("Revogar controle")).clicked() {
-                                        host::set_control(&v.key, 0);
-                                    }
-                                } else if v.wants != 0 {
-                                    if ui
-                                        .add(egui::Button::new(RichText::new(crate::i18n::t("Permitir")).strong().color(on(pal().ok))).fill(pal().ok))
-                                        .on_hover_text(crate::i18n::t("Deixa este espectador jogar no seu PC com o que ele pediu"))
-                                        .clicked()
-                                    {
-                                        host::set_control(&v.key, v.wants);
-                                    }
-                                }
-                            });
-                        });
-                        if v.granted != 0 {
-                            ui.label(RichText::new(crate::tr!("\u{E26E} Jogando com: {}", "\u{E26E} Playing with: {}", crate::control::ctl_desc(v.granted))).small().color(pal().ok));
-                        } else if v.wants != 0 {
-                            ui.label(RichText::new(crate::tr!("\u{E26E} Pediu para jogar ({})", "\u{E26E} Asked to play ({})", crate::control::ctl_desc(v.wants))).small().color(warn));
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-                if st.viewers.iter().any(|v| v.granted != 0) {
-                    if ui.button(crate::i18n::t("\u{E3DE}  Revogar o controle de todos")).clicked() {
-                        host::revoke_all_control();
-                    }
-                    hint(ui, crate::i18n::t("Quem joga usa o seu PC: teclado e mouse dele são enviados ao jogo em primeiro plano. Revogue a qualquer momento."));
-                }
-            });
-
-            card(ui, crate::i18n::t("Chat"), |ui| {
-                if let Some(msg) = chat_box(ui, &mut self.avatars, "h", &st.chat, &st.avatars, &mut self.chat_input) {
-                    match msg.strip_prefix("react:") {
-                        Some(r) => host::send_react(r),
-                        None => host::send_chat(&msg),
-                    }
-                }
-            });
-            self.cam_card(ui, true, st.cam_on, st.cam_error.clone());
-            card(ui, crate::i18n::t("\u{E6C8} Imagem para quem assiste"), |ui| {
-                if let Some(img) = image_combo(ui, "img_host", Some(self.host_image), false) {
-                    self.host_image = img.unwrap_or_default();
-                    host::set_image(self.host_image);
-                }
-                if let Some(img) = image_sliders(ui, self.host_image) {
-                    self.host_image = img;
-                    host::set_image(img);
-                }
-                hint(ui, crate::i18n::t("Como o controle de imagem de uma TV: o ajuste é aplicado no player de quem assiste (na placa de vídeo dele), então não pesa na transmissão nem perde qualidade. Cada espectador pode trocar só para ele. A gravação fica sem o ajuste."));
             });
         }
+    }
+
+    /// Aba "Ajustes" da transmissão: replay e pasta, imagem, câmera e o gráfico.
+    fn host_settings_tab(&mut self, ui: &mut egui::Ui, st: &state::HostStatus) {
+        card(ui, crate::i18n::t("\u{E8C2} Privacidade, gravação e replay"), |ui| {
+            ui.horizontal(|ui| {
+                let mut replay_on = crate::settings::replay();
+                if ui
+                    .checkbox(&mut replay_on, crate::i18n::t("Replay instantâneo"))
+                    .on_hover_text(crate::i18n::t("Guarda sempre os últimos 30 segundos na memória (cerca de 80 MB a 20 Mbps) para salvar uma jogada na hora."))
+                    .changed()
+                {
+                    crate::settings::set_replay(replay_on);
+                }
+                if replay_on && st.replay_secs > 0 {
+                    hint(ui, &crate::tr!("{} s guardados", "{} s stored", st.replay_secs));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button(crate::i18n::t("\u{E24A} Trocar pasta")).on_hover_text(crate::i18n::t("Escolhe onde salvar as gravações e os replays")).clicked() {
+                        let pick = rfd::FileDialog::new()
+                            .set_title(crate::i18n::t("Onde salvar as gravações e os replays"))
+                            .set_directory(crate::record::display_dir())
+                            .pick_folder();
+                        if let Some(d) = pick {
+                            let d = d.display().to_string();
+                            state::log(crate::tr!("[gravação] vídeos serão salvos em {d}", "[recording] videos will be saved to {d}"));
+                            crate::settings::set_videos_dir(Some(d));
+                        }
+                    }
+                    if ui.small_button(crate::i18n::t("\u{E256} Abrir pasta")).clicked() {
+                        let dir = crate::record::videos_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        let target = st.last_saved.clone().filter(|p| std::path::Path::new(p).exists());
+                        let _ = match target {
+                            Some(p) => std::process::Command::new("explorer").arg(format!("/select,{p}")).spawn(),
+                            None => std::process::Command::new("explorer").arg(&dir).spawn(),
+                        };
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(crate::tr!("Salvando em: {}", "Saving to: {}", crate::record::display_dir().display())).small().color(pal().muted)).wrap());
+                if crate::settings::videos_dir().is_some()
+                    && ui.small_button(crate::i18n::t("Usar a pasta padrão")).on_hover_text(crate::i18n::t("Volta a salvar em Vídeos\\GameStream")).clicked()
+                {
+                    crate::settings::set_videos_dir(None);
+                }
+            });
+            hint(ui, crate::i18n::t("Atalhos durante o jogo: Ctrl+F9 = modo privacidade · Ctrl+F10 = salvar replay."));
+        });
+        card(ui, crate::i18n::t("\u{E6C8} Imagem para quem assiste"), |ui| {
+            if let Some(img) = image_combo(ui, "img_host", Some(self.host_image), false) {
+                self.host_image = img.unwrap_or_default();
+                host::set_image(self.host_image);
+            }
+            if let Some(img) = image_sliders(ui, self.host_image) {
+                self.host_image = img;
+                host::set_image(img);
+            }
+            hint(ui, crate::i18n::t("Como o controle de imagem de uma TV: o ajuste é aplicado no player de quem assiste (na placa de vídeo dele), então não pesa na transmissão nem perde qualidade. Cada espectador pode trocar só para ele. A gravação fica sem o ajuste."));
+        });
+        self.cam_card(ui, true, st.cam_on, st.cam_error.clone());
+        card(ui, crate::tr!("\u{E154} Transmissão", "\u{E154} Stream").as_str(), |ui| {
+            let out: Vec<f32> = st.history.iter().map(|s| s.mbps).collect();
+            let target: Vec<f32> = st.history.iter().map(|s| s.fps).collect();
+            line_chart(ui, crate::i18n::t("Taxa de saída (linha tracejada: bitrate alvo)"), "Mbps", &out, pal().ok, Some((&target, pal().muted)));
+            hint(ui, &format!("Encoder: {}", st.encoder));
+        });
     }
 
     // ---------- aba Assistir ----------
@@ -1712,31 +1826,42 @@ impl App {
     }
 
     fn view_live_ui(&mut self, ui: &mut egui::Ui, vs: &state::ViewStatus) {
+        // Volume e janela: a mesma informação do painel dentro da janela do vídeo (sincronizado nos dois sentidos).
+        let mut ctl = state::VIEW_CTL.lock().unwrap().clone();
+
+        // ---- Cabeçalho: com quem, como está a conexão e os controles do vídeo ----
         card(ui, "", |ui| {
             ui.horizontal(|ui| {
                 pill(ui, crate::i18n::t("CONECTADO"), pal().ok);
-                if vs.host_name.is_empty() {
-                    ui.label(RichText::new(&vs.peer).strong());
+                let name = if vs.host_name.is_empty() { vs.peer.clone() } else { vs.host_name.clone() };
+                ui.label(RichText::new(name).font(semibold(16.0)));
+                let (icon, col, tip) = if vs.verified {
+                    (
+                        "\u{E40C}",
+                        pal().ok,
+                        crate::tr!(
+                            "Conexão criptografada · identidade do transmissor verificada · código {}",
+                            "Encrypted connection · streamer identity verified · code {}",
+                            vs.code
+                        ),
+                    )
                 } else {
-                    ui.label(RichText::new(&vs.host_name).strong());
+                    (
+                        "\u{E4E0}",
+                        warn_color(),
+                        crate::tr!(
+                            "Conexão criptografada, porém a identidade do transmissor não foi verificada (conexão por IP) · código {}",
+                            "Encrypted connection, but the streamer's identity was not verified (IP connection) · code {}",
+                            vs.code
+                        ),
+                    )
+                };
+                ui.label(RichText::new(icon).color(col)).on_hover_text(tip);
+                if !vs.host_name.is_empty() {
                     ui.label(RichText::new(&vs.peer).small().color(pal().muted));
                 }
             });
-            if vs.privacy {
-                ui.label(RichText::new(crate::i18n::t("\u{E39E} O transmissor pausou a imagem por um instante (modo privacidade). Volta já.")).strong().color(warn_color()));
-            }
-            if vs.low {
-                ui.label(RichText::new(crate::i18n::t("\u{E9C0} Sua conexão está mais fraca que a dos outros: você recebe a versão leve (720p, 30 FPS) para não travar. Volta à qualidade normal sozinho.")).small().color(pal().muted));
-            }
-            if vs.verified {
-                ui.label(crate::tr!("\u{E2FA} Conexão criptografada · identidade do transmissor verificada · código {}", "\u{E2FA} Encrypted connection · streamer identity verified · code {}", vs.code));
-            } else {
-                ui.label(
-                    RichText::new(crate::tr!("\u{E4E0} Conexão criptografada, porém a identidade do transmissor não foi verificada (conexão por IP) · código {}", "\u{E4E0} Encrypted connection, but the streamer's identity was not verified (IP connection) · code {}", vs.code))
-                        .color(warn_color()),
-                );
-            }
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             let s = &vs.stats;
             let warn = warn_color();
             ui.columns(4, |c| {
@@ -1749,225 +1874,256 @@ impl App {
                 });
                 stat(&mut c[3], crate::i18n::t("Taxa recebida"), format!("{:.1} Mbps", s.mbps));
             });
-            egui::CollapsingHeader::new(crate::i18n::t("\u{E154} Gráfico da conexão (últimos 3 minutos)")).default_open(true).show(ui, |ui| {
-                let h: Vec<state::Sample> = vs.history.iter().copied().collect();
-                let col = |f: fn(&state::Sample) -> f32| h.iter().map(f).collect::<Vec<f32>>();
-                let warn = warn_color();
-                ui.columns(2, |c| {
-                    line_chart(&mut c[0], crate::i18n::t("Ping"), "ms", &col(|s| s.ping), pal().accent, None);
-                    line_chart(&mut c[1], crate::i18n::t("Perda de pacotes"), "%", &col(|s| s.loss), warn, None);
-                });
-                ui.add_space(4.0);
-                ui.columns(2, |c| {
-                    line_chart(&mut c[0], crate::i18n::t("Taxa recebida"), "Mbps", &col(|s| s.mbps), pal().ok, None);
-                    line_chart(&mut c[1], crate::i18n::t("FPS"), "", &col(|s| s.fps), if pal().light { Color32::from_rgb(30, 102, 245) } else { Color32::from_rgb(120, 180, 255) }, None);
-                });
-                hint(ui, crate::i18n::t("Picos de ping ou de perda que se repetem indicam Wi-Fi ou conexão instável."));
-            });
-            // Indicador de áudio recebido: mostra se o som está chegando (e se está em silêncio).
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(crate::i18n::t("Áudio recebido:")).small().color(pal().muted));
-                match s.audio_db {
-                    None => {
-                        ui.label(RichText::new(crate::i18n::t("nenhum (o transmissor não está enviando áudio)")).small().color(warn_color()));
-                    }
-                    Some(db) => {
-                        let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-                        ui.add(egui::ProgressBar::new(level).desired_width(140.0).desired_height(8.0).fill(pal().ok));
-                        let txt = if db <= -60.0 {
-                            crate::i18n::t("silêncio").to_string()
-                        } else {
-                            format!("{db:.0} dB")
-                        };
-                        ui.label(RichText::new(txt).small().color(pal().muted));
-                    }
-                }
-            });
-            if s.audio_db.is_some_and(|db| db > -60.0) {
-                hint(ui, crate::i18n::t("Se não estiver ouvindo, confira a saída de áudio (padrão do Windows) e o volume no painel do vídeo."));
-            }
-            if s.audio_db.is_some() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(crate::i18n::t("\u{E44A} Sincronia do som")).small().color(pal().muted));
-                    if ui
-                        .add(egui::Slider::new(&mut self.audio_delay, 0..=400).suffix(" ms").step_by(10.0))
-                        .on_hover_text(crate::i18n::t("Som adiantado em relação à imagem? Atrase o som até a voz e os efeitos casarem com a imagem (vale na hora)."))
-                        .changed()
-                    {
-                        crate::audio::set_audio_delay(self.audio_delay);
-                    }
-                });
-            }
-            if s.loss >= 2.0 {
-                hint(ui, crate::i18n::t("Perda de pacotes elevada: a conexão (ou o Wi-Fi) está instável. Com bitrate automático, o transmissor reduzirá a taxa."));
-            }
-        });
-
-        if !vs.roster.is_empty() {
-            let avatars = &mut self.avatars;
-            card(ui, &crate::tr!("Na sala ({})", "In the room ({})", vs.roster.len()), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for m in &vs.roster {
-                        egui::Frame::none().fill(pal().input).rounding(pal().radius * 2.0).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let tex = avatars.get(ui.ctx(), &format!("v:{}", m.id), vs.avatars.get(&m.id));
-                                avatar_circle(ui, tex.as_ref(), &m.name, 24.0);
-                                let mut t = RichText::new(&m.name);
-                                if m.id == vs.my_id {
-                                    t = t.strong();
-                                }
-                                ui.label(t);
-                                if m.host {
-                                    ui.label(RichText::new(crate::i18n::t("\u{E0F2} transmitindo")).small().color(pal().live));
-                                }
-                                if m.ctl != 0 {
-                                    ui.label(RichText::new("\u{E26E}").small()).on_hover_text(crate::tr!("Jogando com: {}", "Playing with: {}", crate::control::ctl_desc(m.ctl)));
-                                }
-                                if m.cam {
-                                    ui.label(RichText::new("\u{E9B2}").small()).on_hover_text(crate::i18n::t("Câmera ligada"));
-                                }
-                                if m.id == vs.my_id {
-                                    ui.label(RichText::new(crate::i18n::t("(você)")).small().color(pal().muted));
-                                }
-                            });
-                        });
-                    }
-                });
-            });
-        }
-
-        if vs.host_version.as_deref() == Some("") {
-            card(ui, "", |ui| {
-                ui.label(RichText::new(crate::i18n::t("\u{E4E0} O transmissor está numa versão antiga do GameStream")).strong().color(warn_color()));
-                hint(ui, crate::i18n::t("O vídeo e o som funcionam, mas o chat, a lista da sala e o jogar junto só aparecem quando os dois estiverem na versão nova. Peça para ele fechar e abrir o GameStream: a atualização é automática."));
-            });
-        } else if vs.host_version.as_deref().is_some_and(|v| v != crate::updater::VERSION) {
-            hint(ui, &crate::tr!("O transmissor está na versão v{}; você, na v{}.", "The streamer is on v{}; you are on v{}.", vs.host_version.clone().unwrap_or_default(), crate::updater::VERSION));
-        }
-
-        if vs.has_control {
-            card(ui, crate::i18n::t("Chat"), |ui| {
-                if let Some(msg) = chat_box(ui, &mut self.avatars, "v", &vs.chat, &vs.avatars, &mut self.chat_input) {
-                    match msg.strip_prefix("react:") {
-                        Some(r) => viewer::send_react(r),
-                        None => viewer::send_chat(&msg),
-                    }
-                }
-            });
-            self.cam_card(ui, false, vs.cam_on, vs.cam_error.clone());
-            card(ui, crate::i18n::t("\u{E6C8} Imagem"), |ui| {
-                let host_desc = vs.host_image.describe();
-                ui.horizontal(|ui| {
-                    if let Some(img) = image_combo(ui, "img_view", self.view_image, true) {
-                        self.view_image = img;
-                        viewer::set_image_override(img);
-                    }
-                    if self.view_image.is_none() {
-                        hint(ui, &crate::tr!("(o transmissor escolheu: {host_desc})", "(the streamer chose: {host_desc})"));
-                    }
-                });
-                if let Some(cur) = self.view_image {
-                    if let Some(img) = image_sliders(ui, cur) {
-                        self.view_image = Some(img);
-                        viewer::set_image_override(Some(img));
-                    }
-                }
-                hint(ui, crate::i18n::t("Ajuste de cor só na sua tela (feito pela sua placa de vídeo, sem perder qualidade)."));
-            });
-
-            card(ui, crate::i18n::t("Jogar junto (controle remoto)"), |ui| {
-                hint(ui, crate::i18n::t("Opcional: peça para jogar no PC do transmissor com o seu controle ou com teclado e mouse. Ele precisa permitir."));
-                let asked = vs.ctl_asked != 0;
-                ui.add_enabled_ui(!asked, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.want_pad, crate::i18n::t("Controle"));
-                        let (txt, col) = if vs.pad_found {
-                            (crate::i18n::t("(controle detectado)"), pal().ok)
-                        } else {
-                            (crate::i18n::t("(nenhum controle conectado)"), pal().muted)
-                        };
-                        ui.label(RichText::new(txt).small().color(col));
-                    });
-                    ui.checkbox(&mut self.want_kbm, crate::i18n::t("Teclado e mouse"));
-                });
-                ui.horizontal(|ui| {
-                    if !asked {
-                        let ok = self.want_pad || self.want_kbm;
-                        if ui
-                            .add_enabled(ok, egui::Button::new(RichText::new(crate::i18n::t("\u{E26E}  Pedir para jogar")).strong().color(on(pal().accent))).fill(pal().accent))
-                            .clicked()
-                        {
-                            viewer::request_control(self.want_pad, self.want_kbm);
-                        }
-                    } else if ui.button(crate::i18n::t("Parar de jogar")).clicked() {
-                        viewer::request_control(false, false);
-                    }
-                });
-                if asked && vs.ctl_granted == 0 {
-                    ui.label(RichText::new(crate::i18n::t("Aguardando o transmissor permitir...")).color(warn_color()));
-                }
-                if vs.ctl_granted != 0 {
-                    ui.label(RichText::new(crate::tr!("\u{E182} Liberado: {}", "\u{E182} Allowed: {}", crate::control::ctl_desc(vs.ctl_granted))).strong().color(pal().ok));
-                    if vs.ctl_granted & crate::control::CTL_PAD != 0 {
-                        hint(ui, crate::i18n::t("Seu controle já está ligado ao jogo do transmissor."));
-                    }
-                    if vs.ctl_granted & crate::control::CTL_KBM != 0 {
-                        if vs.kbm_active {
-                            ui.label(RichText::new(crate::i18n::t("\u{E2D8} Teclado e mouse ATIVOS no jogo do transmissor. Aperte F8 na janela do vídeo para soltar.")).color(pal().ok));
-                        } else {
-                            hint(ui, crate::i18n::t("Teclado e mouse: clique na janela do vídeo e aperte F8 para começar a jogar (F8 de novo para soltar)."));
-                        }
-                    }
-                }
-            });
-        }
-
-        // Volume: a mesma informação do painel dentro da janela do vídeo (sincronizado nos dois sentidos).
-        let mut ctl = state::VIEW_CTL.lock().unwrap().clone();
-        card(ui, crate::i18n::t("Som"), |ui| {
-            ui.horizontal(|ui| {
-                let label = if ctl.muted { crate::i18n::t("Ativar som") } else { crate::i18n::t("Silenciar") };
-                if ui.button(label).clicked() {
+            ui.add_space(4.0);
+            // Som e janela do vídeo.
+            ui.horizontal_wrapped(|ui| {
+                let icon = if ctl.muted { "\u{E458}" } else { "\u{E450}" };
+                if ui
+                    .button(RichText::new(icon).size(16.0))
+                    .on_hover_text(if ctl.muted { crate::i18n::t("Ativar som") } else { crate::i18n::t("Silenciar") })
+                    .clicked()
+                {
                     ctl.muted = !ctl.muted;
                 }
                 let mut pct = ctl.volume * 100.0;
-                if ui
-                    .add_enabled(!ctl.muted, egui::Slider::new(&mut pct, 0.0..=200.0).fixed_decimals(0).suffix("%").text(crate::i18n::t("volume")))
-                    .changed()
-                {
+                if ui.add_enabled(!ctl.muted, egui::Slider::new(&mut pct, 0.0..=200.0).fixed_decimals(0).suffix("%")).changed() {
                     ctl.volume = pct / 100.0;
                 }
-            });
-        });
-
-        card(ui, crate::i18n::t("Janela de vídeo"), |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(crate::i18n::t("Tela cheia")).clicked() {
+                if ui.button(crate::tr!("\u{E1D0} Tela cheia", "\u{E1D0} Fullscreen")).clicked() {
                     ctl.fullscreen_toggles += 1;
                 }
                 ui.checkbox(&mut ctl.on_top, crate::i18n::t("Manter sobre as demais janelas"));
             });
-            ui.add_space(4.0);
-            ui.label(RichText::new(crate::i18n::t("Controles na janela de vídeo")).strong());
-            for (k, v) in [
-                (crate::i18n::t("Mover o mouse"), crate::i18n::t("exibe o painel de controles no canto inferior direito")),
-                (crate::i18n::t("Roda do mouse"), crate::i18n::t("zoom a partir da posição do cursor (para cima amplia, para baixo reduz)")),
-                (crate::i18n::t("Arrastar"), crate::i18n::t("com zoom ativo, desloca a imagem")),
-                (crate::i18n::t("Botão do meio"), crate::i18n::t("restaura o tamanho original")),
-                (crate::i18n::t("Duplo clique / F"), crate::i18n::t("tela cheia")),
-                ("M · 9 · 0", crate::i18n::t("silenciar · diminuir · aumentar volume")),
-                ("I", crate::i18n::t("fixa as estatísticas no canto da tela")),
-                ("Enter", crate::i18n::t("escrever no chat (aparece em cima do vídeo para todos)")),
-                ("1 – 6", crate::i18n::t("reações: 👍 😂 🔥 ❤ 😮 GG")),
-                (crate::i18n::t("Botão direito"), crate::i18n::t("aponta um lugar no vídeo para todos (some em 1 segundo)")),
-                ("F8", crate::i18n::t("liga/desliga o controle por teclado e mouse (quando o transmissor permitir)")),
-            ] {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(k).strong().color(pal().accent));
-                    ui.label(RichText::new(v).color(pal().muted));
-                });
+            if vs.privacy {
+                ui.label(RichText::new(crate::i18n::t("\u{E39E} O transmissor pausou a imagem por um instante (modo privacidade). Volta já.")).strong().color(warn_color()));
+            }
+            if vs.low {
+                ui.label(RichText::new(crate::i18n::t("\u{E9C0} Sua conexão está mais fraca que a dos outros: você recebe a versão leve (720p, 30 FPS) para não travar. Volta à qualidade normal sozinho.")).small().color(pal().muted));
+            }
+            if s.loss >= 2.0 {
+                hint(ui, crate::i18n::t("Perda de pacotes elevada: a conexão (ou o Wi-Fi) está instável. Com bitrate automático, o transmissor reduzirá a taxa."));
+            }
+            if vs.host_version.as_deref() == Some("") {
+                ui.label(RichText::new(crate::i18n::t("\u{E4E0} O transmissor está numa versão antiga do GameStream")).strong().color(warn_color()));
+                hint(ui, crate::i18n::t("O vídeo e o som funcionam, mas o chat, a lista da sala e o jogar junto só aparecem quando os dois estiverem na versão nova. Peça para ele fechar e abrir o GameStream: a atualização é automática."));
             }
         });
+
+        // ---- Abas ----
+        let unread = unread_chat(&vs.chat, &vs.my_id, &self.view_chat_seen);
+        let asked_waiting = vs.ctl_asked != 0 && vs.ctl_granted == 0;
+        let vsub = self.view_sub;
+        sub_tabs(
+            ui,
+            &mut self.view_sub,
+            &[
+                ("\u{E17C} Chat".to_string(), if vsub == 0 { 0 } else { unread }),
+                (crate::tr!("\u{E4D6} Sala ({})", "\u{E4D6} Room ({})", vs.roster.len()), 0),
+                (crate::tr!("\u{E26E} Jogar junto", "\u{E26E} Play along"), usize::from(asked_waiting && vsub != 2)),
+                (crate::tr!("\u{E434} Ajustes", "\u{E434} Settings"), 0),
+                (crate::tr!("\u{E000} Conexão", "\u{E000} Connection"), 0),
+            ],
+        );
+        if self.view_sub == 0 {
+            self.view_chat_seen = chat_tail(&vs.chat);
+        }
+
+        match self.view_sub {
+            0 => {
+                card(ui, "", |ui| {
+                    if !vs.has_control {
+                        hint(ui, crate::i18n::t("O vídeo e o som funcionam, mas o chat, a lista da sala e o jogar junto só aparecem quando os dois estiverem na versão nova. Peça para ele fechar e abrir o GameStream: a atualização é automática."));
+                        return;
+                    }
+                    if let Some(msg) = chat_box(ui, &mut self.avatars, "v", &vs.chat, &vs.avatars, &mut self.chat_input) {
+                        match msg.strip_prefix("react:") {
+                            Some(r) => viewer::send_react(r),
+                            None => viewer::send_chat(&msg),
+                        }
+                    }
+                    hint(ui, &crate::tr!(
+                        "Enter na janela do vídeo também abre o chat (aparece em cima do vídeo para todos).",
+                        "Enter in the video window also opens the chat (shown over the video for everyone)."
+                    ));
+                });
+            }
+            1 => {
+                let avatars = &mut self.avatars;
+                card(ui, "", |ui| {
+                    if vs.roster.is_empty() {
+                        hint(ui, crate::i18n::t("Sem chat, lista da sala e jogar junto. Peça para ele abrir o GameStream de novo para atualizar."));
+                    }
+                    for m in &vs.roster {
+                        ui.horizontal(|ui| {
+                            let tex = avatars.get(ui.ctx(), &format!("v:{}", m.id), vs.avatars.get(&m.id));
+                            avatar_circle(ui, tex.as_ref(), &m.name, 30.0);
+                            ui.label(RichText::new(&m.name).font(semibold(14.5)));
+                            if m.host {
+                                ui.label(RichText::new(crate::i18n::t("\u{E0F2} transmitindo")).small().color(pal().live));
+                            }
+                            if m.ctl != 0 {
+                                ui.label(RichText::new("\u{E26E}").small()).on_hover_text(crate::tr!("Jogando com: {}", "Playing with: {}", crate::control::ctl_desc(m.ctl)));
+                            }
+                            if m.cam {
+                                ui.label(RichText::new("\u{E9B2}").small()).on_hover_text(crate::i18n::t("Câmera ligada"));
+                            }
+                            if m.id == vs.my_id {
+                                ui.label(RichText::new(crate::i18n::t("(você)")).small().color(pal().muted));
+                            }
+                        });
+                    }
+                });
+                if vs.has_control {
+                    self.cam_card(ui, false, vs.cam_on, vs.cam_error.clone());
+                }
+            }
+            2 => {
+                card(ui, "", |ui| {
+                    if !vs.has_control {
+                        hint(ui, crate::i18n::t("Sem chat, lista da sala e jogar junto. Peça para ele abrir o GameStream de novo para atualizar."));
+                        return;
+                    }
+                    hint(ui, crate::i18n::t("Opcional: peça para jogar no PC do transmissor com o seu controle ou com teclado e mouse. Ele precisa permitir."));
+                    let asked = vs.ctl_asked != 0;
+                    ui.add_enabled_ui(!asked, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.want_pad, crate::i18n::t("Controle"));
+                            let (txt, col) = if vs.pad_found {
+                                (crate::i18n::t("(controle detectado)"), pal().ok)
+                            } else {
+                                (crate::i18n::t("(nenhum controle conectado)"), pal().muted)
+                            };
+                            ui.label(RichText::new(txt).small().color(col));
+                        });
+                        ui.checkbox(&mut self.want_kbm, crate::i18n::t("Teclado e mouse"));
+                    });
+                    ui.horizontal(|ui| {
+                        if !asked {
+                            let ok = self.want_pad || self.want_kbm;
+                            if ui
+                                .add_enabled(ok, egui::Button::new(RichText::new(crate::i18n::t("\u{E26E}  Pedir para jogar")).strong().color(on(pal().accent))).fill(pal().accent))
+                                .clicked()
+                            {
+                                viewer::request_control(self.want_pad, self.want_kbm);
+                            }
+                        } else if ui.button(crate::i18n::t("Parar de jogar")).clicked() {
+                            viewer::request_control(false, false);
+                        }
+                    });
+                    if asked && vs.ctl_granted == 0 {
+                        ui.label(RichText::new(crate::i18n::t("Aguardando o transmissor permitir...")).color(warn_color()));
+                    }
+                    if vs.ctl_granted != 0 {
+                        ui.label(RichText::new(crate::tr!("\u{E182} Liberado: {}", "\u{E182} Allowed: {}", crate::control::ctl_desc(vs.ctl_granted))).strong().color(pal().ok));
+                        if vs.ctl_granted & crate::control::CTL_PAD != 0 {
+                            hint(ui, crate::i18n::t("Seu controle já está ligado ao jogo do transmissor."));
+                        }
+                        if vs.ctl_granted & crate::control::CTL_KBM != 0 {
+                            if vs.kbm_active {
+                                ui.label(RichText::new(crate::i18n::t("\u{E2D8} Teclado e mouse ATIVOS no jogo do transmissor. Aperte F8 na janela do vídeo para soltar.")).color(pal().ok));
+                            } else {
+                                hint(ui, crate::i18n::t("Teclado e mouse: clique na janela do vídeo e aperte F8 para começar a jogar (F8 de novo para soltar)."));
+                            }
+                        }
+                    }
+                });
+            }
+            3 => {
+                if vs.has_control {
+                    card(ui, crate::i18n::t("\u{E6C8} Imagem"), |ui| {
+                        let host_desc = vs.host_image.describe();
+                        ui.horizontal(|ui| {
+                            if let Some(img) = image_combo(ui, "img_view", self.view_image, true) {
+                                self.view_image = img;
+                                viewer::set_image_override(img);
+                            }
+                            if self.view_image.is_none() {
+                                hint(ui, &crate::tr!("(o transmissor escolheu: {host_desc})", "(the streamer chose: {host_desc})"));
+                            }
+                        });
+                        if let Some(cur) = self.view_image {
+                            if let Some(img) = image_sliders(ui, cur) {
+                                self.view_image = Some(img);
+                                viewer::set_image_override(Some(img));
+                            }
+                        }
+                        hint(ui, crate::i18n::t("Ajuste de cor só na sua tela (feito pela sua placa de vídeo, sem perder qualidade)."));
+                    });
+                }
+                card(ui, crate::i18n::t("Som"), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(crate::i18n::t("\u{E44A} Sincronia do som")).color(pal().muted));
+                        if ui
+                            .add(egui::Slider::new(&mut self.audio_delay, 0..=400).suffix(" ms").step_by(10.0))
+                            .on_hover_text(crate::i18n::t("Som adiantado em relação à imagem? Atrase o som até a voz e os efeitos casarem com a imagem (vale na hora)."))
+                            .changed()
+                        {
+                            crate::audio::set_audio_delay(self.audio_delay);
+                        }
+                    });
+                    hint(ui, crate::i18n::t("Som adiantado em relação à imagem? Atrase o som até a voz e os efeitos casarem com a imagem (vale na hora)."));
+                });
+                card(ui, crate::i18n::t("Controles na janela de vídeo"), |ui| {
+                    for (k, v) in [
+                        (crate::i18n::t("Mover o mouse"), crate::i18n::t("exibe o painel de controles no canto inferior direito")),
+                        (crate::i18n::t("Roda do mouse"), crate::i18n::t("zoom a partir da posição do cursor (para cima amplia, para baixo reduz)")),
+                        (crate::i18n::t("Arrastar"), crate::i18n::t("com zoom ativo, desloca a imagem")),
+                        (crate::i18n::t("Botão do meio"), crate::i18n::t("restaura o tamanho original")),
+                        (crate::i18n::t("Duplo clique / F"), crate::i18n::t("tela cheia")),
+                        ("M · 9 · 0", crate::i18n::t("silenciar · diminuir · aumentar volume")),
+                        ("I", crate::i18n::t("fixa as estatísticas no canto da tela")),
+                        ("Enter", crate::i18n::t("escrever no chat (aparece em cima do vídeo para todos)")),
+                        ("1 – 6", crate::i18n::t("reações: 👍 😂 🔥 ❤ 😮 GG")),
+                        (crate::i18n::t("Botão direito"), crate::i18n::t("aponta um lugar no vídeo para todos (some em 1 segundo)")),
+                        ("F8", crate::i18n::t("liga/desliga o controle por teclado e mouse (quando o transmissor permitir)")),
+                    ] {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(k).strong().color(pal().accent));
+                            ui.label(RichText::new(v).color(pal().muted));
+                        });
+                    }
+                });
+            }
+            _ => {
+                let s = &vs.stats;
+                card(ui, "", |ui| {
+                    let h: Vec<state::Sample> = vs.history.iter().copied().collect();
+                    let col = |f: fn(&state::Sample) -> f32| h.iter().map(f).collect::<Vec<f32>>();
+                    let warn = warn_color();
+                    ui.columns(2, |c| {
+                        line_chart(&mut c[0], crate::i18n::t("Ping"), "ms", &col(|s| s.ping), pal().accent, None);
+                        line_chart(&mut c[1], crate::i18n::t("Perda de pacotes"), "%", &col(|s| s.loss), warn, None);
+                    });
+                    ui.add_space(4.0);
+                    ui.columns(2, |c| {
+                        line_chart(&mut c[0], crate::i18n::t("Taxa recebida"), "Mbps", &col(|s| s.mbps), pal().ok, None);
+                        line_chart(&mut c[1], crate::i18n::t("FPS"), "", &col(|s| s.fps), if pal().light { Color32::from_rgb(30, 102, 245) } else { Color32::from_rgb(120, 180, 255) }, None);
+                    });
+                    hint(ui, crate::i18n::t("Picos de ping ou de perda que se repetem indicam Wi-Fi ou conexão instável."));
+                    // Indicador de áudio recebido: mostra se o som está chegando (e se está em silêncio).
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(crate::i18n::t("Áudio recebido:")).small().color(pal().muted));
+                        match s.audio_db {
+                            None => {
+                                ui.label(RichText::new(crate::i18n::t("nenhum (o transmissor não está enviando áudio)")).small().color(warn_color()));
+                            }
+                            Some(db) => {
+                                let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+                                ui.add(egui::ProgressBar::new(level).desired_width(140.0).desired_height(8.0).fill(pal().ok));
+                                let txt = if db <= -60.0 { crate::i18n::t("silêncio").to_string() } else { format!("{db:.0} dB") };
+                                ui.label(RichText::new(txt).small().color(pal().muted));
+                            }
+                        }
+                    });
+                    if s.audio_db.is_some_and(|db| db > -60.0) {
+                        hint(ui, crate::i18n::t("Se não estiver ouvindo, confira a saída de áudio (padrão do Windows) e o volume no painel do vídeo."));
+                    }
+                    if vs.host_version.as_deref().is_some_and(|v| !v.is_empty() && v != crate::updater::VERSION) {
+                        hint(ui, &crate::tr!("O transmissor está na versão v{}; você, na v{}.", "The streamer is on v{}; you are on v{}.", vs.host_version.clone().unwrap_or_default(), crate::updater::VERSION));
+                    }
+                });
+            }
+        }
 
         if ctl != *state::VIEW_CTL.lock().unwrap() {
             audio::set_volume(ctl.volume);
@@ -2109,29 +2265,96 @@ impl App {
             ));
         });
         let files = self.rec_files.1.clone();
+        // Miniaturas: carrega as que já existem; as que faltam são geradas em segundo plano.
+        if self.thumbs_checked.elapsed() > Duration::from_secs(3) {
+            self.thumbs_checked = std::time::Instant::now();
+            let ctx = ui.ctx().clone();
+            crate::library::fill_thumbs(files.iter().take(200).map(|f| f.0.clone()).collect(), move || ctx.request_repaint());
+            for (path, ..) in files.iter().take(200) {
+                if self.thumbs.get(path).is_some_and(|t| t.is_some()) {
+                    continue;
+                }
+                let tex = std::fs::read(crate::library::thumb_path(path)).ok().and_then(|png| crate::library::decode(&png)).map(|(size, rgba)| {
+                    ui.ctx().load_texture(format!("thumb-{}", path.display()), egui::ColorImage::from_rgba_unmultiplied(size, &rgba), egui::TextureOptions::LINEAR)
+                });
+                self.thumbs.insert(path.clone(), tex);
+            }
+        }
+        let thumbs = &self.thumbs;
         card(ui, "", |ui| {
             if files.is_empty() {
                 hint(ui, &crate::tr!("Nenhum vídeo ainda.", "No videos yet."));
                 return;
             }
             for (path, size, t) in files.iter().take(200) {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("\u{E792}").size(20.0).color(pal().accent));
-                    ui.vertical(|ui| {
-                        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                        ui.add(egui::Label::new(RichText::new(name).font(semibold(14.0))).truncate());
-                        ui.label(RichText::new(format!("{}  ·  {:.0} MB", ago(*t), *size as f64 / 1_048_576.0)).small().color(pal().muted));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("\u{E256}").on_hover_text(crate::tr!("Mostrar na pasta", "Show in folder")).clicked() {
-                            use std::os::windows::process::CommandExt;
-                            let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+                let meta = crate::library::meta(path).unwrap_or_default();
+                let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let replay = name.starts_with("Replay");
+                let mut open = false;
+                egui::Frame::none().fill(pal().input).rounding(pal().radius * 0.8).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        // Miniatura 16:9 (clique = assistir), com a duração no canto.
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(128.0, 72.0), egui::Sense::click());
+                        let r = pal().radius * 0.6;
+                        match thumbs.get(path) {
+                            Some(Some(tex)) => {
+                                egui::Image::new((tex.id(), rect.size())).rounding(r).paint_at(ui, rect);
+                            }
+                            _ => {
+                                ui.painter().rect_filled(rect, r, pal().widget);
+                                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "\u{E792}", egui::FontId::proportional(26.0), pal().muted);
+                            }
                         }
-                        if ui.button(crate::tr!("\u{E3D0} Assistir", "\u{E3D0} Play")).clicked() {
-                            let _ = std::process::Command::new("explorer").arg(path).spawn();
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rect, r, Color32::from_black_alpha(90));
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "\u{E3D2}", egui::FontId::proportional(30.0), Color32::WHITE);
                         }
+                        if let Some(s) = meta.secs {
+                            let txt = if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) };
+                            let g = ui.painter().layout_no_wrap(txt, egui::FontId::proportional(11.0), Color32::WHITE);
+                            let br = egui::Rect::from_min_size(rect.right_bottom() - g.size() - egui::vec2(10.0, 8.0), g.size() + egui::vec2(6.0, 3.0));
+                            ui.painter().rect_filled(br, 3.0, Color32::from_black_alpha(170));
+                            ui.painter().galley(br.min + egui::vec2(3.0, 1.5), g, Color32::WHITE);
+                        }
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr!("Assistir", "Play")).clicked() {
+                            open = true;
+                        }
+
+                        ui.vertical(|ui| {
+                            ui.set_width((ui.available_width() - 130.0).max(120.0));
+                            // O que estava sendo transmitido: o jogo, ou a janela/monitor.
+                            let (icon, what) = match (&meta.game, meta.source_kind.as_str()) {
+                                (Some(g), _) => ("\u{E26E}", g.clone()),
+                                (None, "window") => ("\u{E5DA}", meta.source.clone()),
+                                (None, "monitor") => ("\u{E32E}", meta.source.clone()),
+                                _ => ("\u{E792}", name.clone()),
+                            };
+                            ui.add(egui::Label::new(RichText::new(format!("{icon} {what}")).font(semibold(14.5))).truncate());
+                            if let Some(title) = &meta.title {
+                                ui.add(egui::Label::new(RichText::new(format!("“{title}”")).small().color(pal().text)).truncate());
+                            }
+                            let kind = if replay { crate::tr!("Replay", "Replay") } else { crate::tr!("Gravação", "Recording") };
+                            ui.label(RichText::new(format!("{kind}  ·  {}  ·  {:.0} MB", ago(*t), *size as f64 / 1_048_576.0)).small().color(pal().muted));
+                            if meta.game.is_some() && !meta.source.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(&meta.source).small().color(pal().muted)).truncate());
+                            }
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("\u{E256}").on_hover_text(crate::tr!("Mostrar na pasta", "Show in folder")).clicked() {
+                                use std::os::windows::process::CommandExt;
+                                let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+                            }
+                            if ui.button(crate::tr!("\u{E3D0} Assistir", "\u{E3D0} Play")).clicked() {
+                                open = true;
+                            }
+                        });
                     });
                 });
+                if open {
+                    let _ = std::process::Command::new("explorer").arg(path).spawn();
+                }
+                ui.add_space(4.0);
             }
         });
     }
@@ -2372,20 +2595,10 @@ impl App {
                     }
                 });
             } else {
-                ui.horizontal(|ui| {
-                    let label = if self.cam_sel.is_empty() { crate::i18n::t("Câmera padrão").to_string() } else { self.cam_sel.clone() };
-                    egui::ComboBox::from_id_salt(if hosting { "cam_h" } else { "cam_v" })
-                        .width(ui.available_width() - 190.0)
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.cam_sel, String::new(), crate::i18n::t("Câmera padrão"));
-                            for d in &devices {
-                                ui.selectable_value(&mut self.cam_sel, d.clone(), d);
-                            }
-                        });
-                    if ui.small_button("\u{E094}").on_hover_text(crate::i18n::t("Procurar câmeras de novo")).clicked() {
-                        *self.cam_devices.lock().unwrap() = None;
-                    }
+                // Da direita para a esquerda: os botões primeiro e a lista de câmeras ocupa o que sobrar
+                // (nunca passa da borda, seja qual for a largura do texto dos botões).
+                let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 6.0);
+                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(egui::Button::new(RichText::new(crate::i18n::t("\u{E9B2} Ligar minha câmera")).strong().color(on(pal().accent))).fill(pal().accent))
                         .clicked()
@@ -2393,6 +2606,19 @@ impl App {
                         let dev = Some(self.cam_sel.clone());
                         if hosting { host::set_camera(dev) } else { viewer::set_camera(dev) }
                     }
+                    if ui.small_button("\u{E094}").on_hover_text(crate::i18n::t("Procurar câmeras de novo")).clicked() {
+                        *self.cam_devices.lock().unwrap() = None;
+                    }
+                    let label = if self.cam_sel.is_empty() { crate::i18n::t("Câmera padrão").to_string() } else { self.cam_sel.clone() };
+                    egui::ComboBox::from_id_salt(if hosting { "cam_h" } else { "cam_v" })
+                        .width(ui.available_width().max(80.0))
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.cam_sel, String::new(), crate::i18n::t("Câmera padrão"));
+                            for d in &devices {
+                                ui.selectable_value(&mut self.cam_sel, d.clone(), d);
+                            }
+                        });
                 });
             }
             if let Some(e) = cam_error {
@@ -2698,6 +2924,11 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Na bandeja ninguém vê a janela: atualiza bem devagar (quase nada de processador).
         ctx.request_repaint_after(Duration::from_millis(if crate::tray::is_hidden() { 2000 } else { 250 }));
+        // Testes automatizados: começa a transmitir sozinho (com as opções salvas), sem cliques.
+        static TEST_AUTOSTART: std::sync::Once = std::sync::Once::new();
+        if std::env::var("GAMESTREAM_TEST_AUTOSTART").as_deref() == Ok("host") {
+            TEST_AUTOSTART.call_once(|| self.start_host());
+        }
         match START_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
             2 => {
                 START_HIDDEN.store(1, std::sync::atomic::Ordering::Relaxed);

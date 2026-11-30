@@ -58,7 +58,8 @@ Vídeo HEVC acelerado pela placa de vídeo, conexão direta e criptografada entr
 - **Pré-visualização local** da transmissão, sem áudio.
 - **Atualização automática, como no Discord**: ao abrir, o aplicativo instala a versão nova (conferida por SHA-256) e reabre sozinho. Com o app aberto, só atualiza se não houver transmissão nem conexão ativa. Ao conectar, transmissor e espectador trocam a versão e o app avisa quando um dos lados está desatualizado.
 - **Português e inglês**, com oito temas visuais: Grafite (padrão), Dracula, Tokyo Night, Catppuccin, Gruvbox, Nord, Rosé Pine e um tema claro (Latte), escolhidos em Ajustes com uma miniatura de cada.
-- **Menu lateral**: Transmitir, Assistir, Amigos (quem você já assistiu, com AO VIVO/online e o jogo), Gravações (seus vídeos e replays, para assistir ou abrir na pasta) e Ajustes.
+- **Menu lateral**: Transmitir, Assistir, Amigos (quem você já assistiu, com AO VIVO/online e o jogo), Gravações (seus vídeos e replays com miniatura, duração e o que estava sendo transmitido: o jogo, a janela ou o monitor) e Ajustes.
+- **Tela ao vivo sem rolar**: transmitindo ou assistindo, o essencial fica num cabeçalho fixo (status, números, botões rápidos, código da sala, volume e tela cheia, avisos que pedem ação) e o resto em abas: Espectadores, Chat (com selo de não lidas), Convite e Ajustes para quem transmite; Chat, Sala, Jogar junto, Ajustes e Conexão para quem assiste.
 
 <table>
   <tr>

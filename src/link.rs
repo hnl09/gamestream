@@ -27,6 +27,9 @@ pub fn web_link(code: &str) -> Option<String> {
 /// Registra `gamestream://` para este usuário (HKCU), apontando para este executável.
 /// Roda em segundo plano a cada abertura (corrige o caminho se o app mudar de pasta).
 pub fn register_scheme() {
+    if crate::settings::throwaway_exe() {
+        return;
+    }
     std::thread::spawn(|| {
         use std::os::windows::process::CommandExt;
         let Ok(exe) = std::env::current_exe() else { return };
