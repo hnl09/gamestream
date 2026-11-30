@@ -2,9 +2,10 @@ GAMESTREAM - GUIA DE USO
 ========================
 
 O GameStream transmite vídeo e áudio com baixa latência entre computadores
-Windows. Abra o gamestream.exe; a interface possui duas abas: Transmitir e
-Assistir. O menu ⚙ (canto superior direito) permite trocar o idioma
-(Português / English) e o tema visual (Padrão, Agente ou Bioameaça).
+Windows. Abra o gamestream.exe; o menu à esquerda tem Transmitir, Assistir,
+Amigos, Gravações e, embaixo, Ajustes (idioma, avisos, iniciar com o Windows
+e o tema visual: Grafite, Dracula, Tokyo Night, Catppuccin, Gruvbox, Nord,
+Rosé Pine ou Claro).
 
 ------------------------------------------------------------
 TRANSMITIR
@@ -119,12 +120,12 @@ ASSISTIR
      que a dos outros, só essa pessoa recebe uma versão mais leve (720p).
   9. Fechar a janela deixa o GameStream na bandeja (perto do relógio); para
      sair, clique com o botão direito no ícone e em "Sair". O GameStream
-     inicia com o Windows, só na bandeja (dá para desligar no menu ⚙).
+     inicia com o Windows, só na bandeja (dá para desligar em Ajustes).
      Quando alguém das suas "Salas recentes" começa a transmitir, você é
      avisado na hora por um aviso do GameStream no canto da tela ("Fulano
      está jogando League of Legends", ou o título que a pessoa escreveu),
      mesmo com as notificações do Windows desligadas. Clique para assistir.
-     Também dá para desligar no menu ⚙. Transmitindo, o botão "Chamar
+     Também dá para desligar em Ajustes. Transmitindo, o botão "Chamar
      amigos" avisa de novo quem já te assistiu (no máximo a cada 4 min).
      Em "Salas recentes", "● online" mostra quem está com o GameStream aberto.
   10. Se a conexão cair, o aplicativo reconecta sozinho (até 3 minutos) na

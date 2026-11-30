@@ -55,35 +55,52 @@ const MAX_RECENT: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
-    Default,
-    Agent,
-    Biohazard,
+    /// Padrão: grafite com laranja (original do GameStream).
+    Grafite,
+    Dracula,
+    TokyoNight,
+    Catppuccin,
+    Gruvbox,
+    Nord,
+    RosePine,
+    /// Claro (Catppuccin Latte).
+    Latte,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 3] = [Theme::Default, Theme::Agent, Theme::Biohazard];
+    pub const ALL: [Theme; 8] =
+        [Theme::Grafite, Theme::Dracula, Theme::TokyoNight, Theme::Catppuccin, Theme::Gruvbox, Theme::Nord, Theme::RosePine, Theme::Latte];
 
     pub fn id(self) -> &'static str {
         match self {
-            Theme::Default => "default",
-            Theme::Agent => "agent",
-            Theme::Biohazard => "biohazard",
+            Theme::Grafite => "grafite",
+            Theme::Dracula => "dracula",
+            Theme::TokyoNight => "tokyo-night",
+            Theme::Catppuccin => "catppuccin",
+            Theme::Gruvbox => "gruvbox",
+            Theme::Nord => "nord",
+            Theme::RosePine => "rose-pine",
+            Theme::Latte => "latte",
         }
     }
 
     pub fn label(self) -> &'static str {
-        match (self, is_en()) {
-            (Theme::Default, false) => "Padrão",
-            (Theme::Default, true) => "Default",
-            (Theme::Agent, false) => "Agente",
-            (Theme::Agent, true) => "Agent",
-            (Theme::Biohazard, false) => "Bioameaça",
-            (Theme::Biohazard, true) => "Biohazard",
+        match self {
+            Theme::Grafite => "Grafite",
+            Theme::Dracula => "Dracula",
+            Theme::TokyoNight => "Tokyo Night",
+            Theme::Catppuccin => "Catppuccin",
+            Theme::Gruvbox => "Gruvbox",
+            Theme::Nord => "Nord",
+            Theme::RosePine => "Rosé Pine",
+            Theme::Latte if is_en() => "Light (Latte)",
+            Theme::Latte => "Claro (Latte)",
         }
     }
 
+    /// Temas antigos (Padrão, Agente, Bioameaça) e desconhecidos viram o Grafite.
     fn from_id(s: &str) -> Theme {
-        Theme::ALL.into_iter().find(|t| t.id() == s).unwrap_or(Theme::Default)
+        Theme::ALL.into_iter().find(|t| t.id() == s).unwrap_or(Theme::Grafite)
     }
 }
 
@@ -116,7 +133,7 @@ fn init() {
             _ => !(existing_user || system_is_pt()),
         };
         EN.store(en, Ordering::Relaxed);
-        let theme = Theme::from_id(saved["theme"].as_str().unwrap_or("default"));
+        let theme = Theme::from_id(saved["theme"].as_str().unwrap_or("grafite"));
         THEME.store(Theme::ALL.iter().position(|t| *t == theme).unwrap_or(0) as u8, Ordering::Relaxed);
         let mut x = EXTRA.lock().unwrap();
         x.nick = crate::control::clean_name(saved["nick"].as_str().unwrap_or(""));

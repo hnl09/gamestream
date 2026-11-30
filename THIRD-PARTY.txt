@@ -13,3 +13,13 @@ mpv.exe, vulkan-1.dll
   Licença: GNU GPL v2+. Código-fonte: https://github.com/mpv-player/mpv
 
 O GameStream executa esses programas como processos separados.
+
+Embutidos no gamestream.exe:
+
+Fonte Inter - https://github.com/rsms/inter
+  Copyright 2016 The Inter Project Authors.
+  Licença: SIL Open Font License 1.1 (texto completo em assets/fonts/OFL.txt no
+  código-fonte: https://github.com/hnl09/gamestream).
+
+Ícones Phosphor (egui-phosphor) - https://phosphoricons.com
+  Licença: MIT.

@@ -1,4 +1,4 @@
-# Gera assets\icon.ico (16 a 256 px) e assets\icon.png (256 px) a partir de um desenho vetorial.
+﻿# Gera assets\icon.ico (16 a 256 px) e assets\icon.png (256 px) a partir de um desenho vetorial.
 # Uso: powershell -ExecutionPolicy Bypass -File assets\make-icon.ps1
 Add-Type -AssemblyName System.Drawing
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -11,7 +11,7 @@ function Draw-Icon([int]$n) {
     $g.Clear([System.Drawing.Color]::Transparent)
     $s = $n / 256.0
 
-    # Fundo: quadrado arredondado com degradê roxo (cor de destaque do app).
+    # Fundo: quadrado arredondado grafite (tema padrão), com "play" e ondas em laranja.
     $m = [Math]::Max(1, [Math]::Round(8 * $s)); $w = $n - 2 * $m; $r = 56 * $s
     $path = New-Object System.Drawing.Drawing2D.GraphicsPath
     $path.AddArc($m, $m, 2 * $r, 2 * $r, 180, 90)
@@ -19,21 +19,26 @@ function Draw-Icon([int]$n) {
     $path.AddArc($m + $w - 2 * $r, $m + $w - 2 * $r, 2 * $r, 2 * $r, 0, 90)
     $path.AddArc($m, $m + $w - 2 * $r, 2 * $r, 2 * $r, 90, 90)
     $path.CloseFigure()
-    $bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush (New-Object System.Drawing.PointF 0, 0), (New-Object System.Drawing.PointF $n, $n), ([System.Drawing.Color]::FromArgb(255, 150, 120, 255)), ([System.Drawing.Color]::FromArgb(255, 84, 52, 214))
+    $bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush (New-Object System.Drawing.PointF 0, 0), (New-Object System.Drawing.PointF $n, $n), ([System.Drawing.Color]::FromArgb(255, 52, 56, 66)), ([System.Drawing.Color]::FromArgb(255, 16, 17, 20))
     $g.FillPath($bg, $path)
+    # Contorno sutil (destaca o ícone em barras de tarefas escuras).
+    if ($n -ge 32) {
+        $edge = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(70, 255, 255, 255)), ([float][Math]::Max(1, 3 * $s))
+        $g.DrawPath($edge, $path)
+    }
 
-    $white = [System.Drawing.Color]::White
-    # Triângulo de "play".
+    $orange = [System.Drawing.Color]::FromArgb(255, 255, 107, 61)
+    # Triângulo de "play" (laranja).
     $pts = [System.Drawing.PointF[]]@(
         (New-Object System.Drawing.PointF (78 * $s), (68 * $s)),
         (New-Object System.Drawing.PointF (78 * $s), (188 * $s)),
         (New-Object System.Drawing.PointF (176 * $s), (128 * $s))
     )
-    $g.FillPolygon((New-Object System.Drawing.SolidBrush $white), $pts)
+    $g.FillPolygon((New-Object System.Drawing.SolidBrush $orange), $pts)
 
     # Ondas de transmissão (só onde há espaço para ficarem legíveis).
     if ($n -ge 32) {
-        $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(235, 255, 255, 255)), ([float](14 * $s))
+        $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 255, 143, 102)), ([float](14 * $s))
         $pen.StartCap = 'Round'; $pen.EndCap = 'Round'
         $cx = 150 * $s; $cy = 106 * $s
         foreach ($rad in @(52, 86)) {

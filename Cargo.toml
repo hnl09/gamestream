@@ -1,6 +1,6 @@
 [package]
 name = "gamestream"
-version = "0.9.11"
+version = "0.9.12"
 edition = "2021"
 description = "Transmissão de vídeo e áudio com baixa latência para Windows (HEVC acelerado por GPU + QUIC)"
 license = "MIT"
@@ -13,6 +13,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 cpal = "0.15"
 eframe = "0.29"
+egui-phosphor = "0.7.3"
 flate2 = "1"
 if-addrs = "0.13"
 opus = "0.3"

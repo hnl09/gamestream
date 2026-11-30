@@ -39,7 +39,7 @@ Vídeo HEVC acelerado pela placa de vídeo, conexão direta e criptografada entr
 - **Câmeras de todo mundo** (opcional), como numa chamada do Discord: o transmissor e cada espectador podem ligar a própria câmera; todos veem as câmeras em janelinhas no canto da tela, inclusive a própria. Arraste para mover: as janelinhas se encaixam numa grade invisível, sem nunca ficar uma por cima da outra; a roda do mouse aumenta ou diminui. Botão direito → **Desativar vídeo** esconde a câmera daquela pessoa só para você (como no Discord); o card da câmera lista as desativadas para mostrar de novo. ~0,35 Mbps por câmera; desligada por padrão.
 - **Link de um clique**: "Copiar link" ao lado do código da sala gera um link https; quem clica (no Discord, por exemplo) abre o GameStream já entrando na sala. Se o app já estiver aberto, ele troca para a sala do link.
 - **Gráfico da conexão**: ping, perda de pacotes, taxa e FPS dos últimos 3 minutos para quem assiste; taxa de saída e bitrate alvo para quem transmite.
-- **Sons de aviso** discretos quando alguém entra, pede para jogar ou manda mensagem (desligáveis no menu ⚙).
+- **Sons de aviso** discretos quando alguém entra, pede para jogar ou manda mensagem (desligáveis em Ajustes).
 - **App para Android** (assistir pelo celular): baixe o `GameStream.apk` na página de releases, instale (o Android pede para permitir "instalar apps desconhecidos"), digite o código da sala e assista com imagem e som, chat e reações. Abre direto pelo link de convite, mostra as salas recentes (com o selo AO VIVO) e se atualiza sozinho pelo GitHub.
 - **Se quem transmite parar e começar de novo** (ex.: para trocar algo), quem assiste espera até 1 minuto e volta sozinho, sem precisar entrar de novo.
 - **Seguir o jogo** (como o Discord faz com o LoL): transmitindo a janela de um launcher (cliente do League of Legends, Riot Client, Steam, Battle.net...), quando ele abre o jogo a transmissão passa sozinha para a janela do jogo, e volta para o launcher quando o jogo fecha. O som do jogo vem junto. Funciona com o jogo em tela cheia sem bordas ou em janela.
@@ -57,7 +57,8 @@ Vídeo HEVC acelerado pela placa de vídeo, conexão direta e criptografada entr
 - **Painel por espectador**: ping, perda de pacotes e taxa de cada espectador, além dos pedidos de controle.
 - **Pré-visualização local** da transmissão, sem áudio.
 - **Atualização automática, como no Discord**: ao abrir, o aplicativo instala a versão nova (conferida por SHA-256) e reabre sozinho. Com o app aberto, só atualiza se não houver transmissão nem conexão ativa. Ao conectar, transmissor e espectador trocam a versão e o app avisa quando um dos lados está desatualizado.
-- **Português e inglês**, com três temas visuais (Padrão, Agente e Bioameaça), selecionáveis no menu ⚙.
+- **Português e inglês**, com oito temas visuais: Grafite (padrão), Dracula, Tokyo Night, Catppuccin, Gruvbox, Nord, Rosé Pine e um tema claro (Latte), escolhidos em Ajustes com uma miniatura de cada.
+- **Menu lateral**: Transmitir, Assistir, Amigos (quem você já assistiu, com AO VIVO/online e o jogo), Gravações (seus vídeos e replays, para assistir ou abrir na pasta) e Ajustes.
 
 <table>
   <tr>
