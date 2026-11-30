@@ -102,8 +102,8 @@ pub fn run(join: Option<String>, hidden: bool) -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("GameStream")
-            .with_inner_size([640.0, 820.0])
-            .with_min_inner_size([520.0, 560.0])
+            .with_inner_size([760.0, 820.0])
+            .with_min_inner_size([600.0, 560.0])
             .with_visible(!hidden)
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()),
         ..Default::default()
@@ -267,6 +267,18 @@ fn error_box(ui: &mut egui::Ui, msg: &str) {
             ui.label(RichText::new(format!("⚠  {msg}")).color(Color32::from_rgb(255, 200, 200)));
         });
     ui.add_space(10.0);
+}
+
+/// Texto com uma bolinha na frente (desenhada: a fonte padrão não tem "●", que vira um quadrado).
+fn dot_label(ui: &mut egui::Ui, text: RichText, color: Color32) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let h = ui.text_style_height(&egui::TextStyle::Body).min(14.0);
+        let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, h), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 3.5, color);
+        ui.label(text.color(color));
+    })
+    .response
 }
 
 fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -1114,7 +1126,7 @@ impl App {
                     ui.label(RichText::new(crate::i18n::t("🙈 Modo privacidade ligado: os espectadores veem \"Volto já\" (sem imagem e sem som).")).strong().color(pal().live));
                 }
                 if st.recording.is_some() {
-                    ui.label(RichText::new(crate::i18n::t("● Gravando")).small().color(pal().live));
+                    dot_label(ui, RichText::new(crate::i18n::t("Gravando")).small(), pal().live);
                 }
                 ui.horizontal(|ui| {
                     let mut replay_on = crate::settings::replay();
@@ -1545,8 +1557,7 @@ impl App {
                                     match rooms.get(&r.code) {
                                         Some(i) if i.live => pill(ui, crate::i18n::t("AO VIVO"), pal().live),
                                         Some(i) if i.online => {
-                                            ui.label(RichText::new(crate::tr!("● online", "● online")).small().color(pal().ok))
-                                                .on_hover_text(crate::tr!("Está com o GameStream aberto (não está transmitindo).", "Has GameStream open (not streaming)."));
+                                            dot_label(ui, RichText::new("online").small(), pal().ok).on_hover_text(crate::tr!("Está com o GameStream aberto (não está transmitindo).", "Has GameStream open (not streaming)."));
                                         }
                                         Some(_) => {
                                             ui.label(RichText::new(crate::i18n::t("offline")).small().color(pal().muted));
@@ -2032,7 +2043,7 @@ impl App {
         card(ui, crate::i18n::t("📷 Câmera"), |ui| {
             if cam_on {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(crate::i18n::t("● Sua câmera está ligada")).strong().color(pal().live));
+                    dot_label(ui, RichText::new(crate::i18n::t("Sua câmera está ligada")).strong(), pal().live);
                     if ui.button(crate::i18n::t("Desligar câmera")).clicked() {
                         if hosting { host::set_camera(None) } else { viewer::set_camera(None) }
                     }
@@ -2506,6 +2517,8 @@ impl eframe::App for App {
                                     ui.close_menu();
                                 }
                             }
+                            ui.separator();
+                            ui.label(RichText::new(format!("GameStream v{}", crate::updater::VERSION)).small().color(pal().muted));
                         })
                         .response
                         .on_hover_text(crate::i18n::t("Idioma e tema"));
@@ -2530,13 +2543,16 @@ impl eframe::App for App {
                             crate::updater::UpdateState::Downloading(tag, p) => {
                                 ui.label(RichText::new(crate::tr!("Baixando {tag}... {:.0}%", "Downloading {tag}... {:.0}%", p * 100.0)).small().color(pal().muted));
                             }
-                            crate::updater::UpdateState::Error(e) => {
+                            // A versão só aparece se couber (numa janela estreita ela cobriria as
+                            // abas); ela também fica no menu ⚙.
+                            crate::updater::UpdateState::Error(e) if ui.available_width() > 80.0 => {
                                 ui.label(RichText::new(format!("v{}", crate::updater::VERSION)).small().color(pal().muted))
                                     .on_hover_text(crate::tr!("Não foi possível verificar atualizações: {e}", "Could not check for updates: {e}"));
                             }
-                            _ => {
+                            _ if ui.available_width() > 80.0 => {
                                 ui.label(RichText::new(format!("v{}", crate::updater::VERSION)).small().color(pal().muted));
                             }
+                            _ => {}
                         }
                         if ui.available_width() < 130.0 {
                             // Sem espaço (janela estreita): o status já aparece dentro de cada aba.
