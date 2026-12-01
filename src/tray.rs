@@ -147,6 +147,54 @@ pub fn hide_main() {
     }
 }
 
+/// Último quadro desenhado pela interface (ms desde que o app abriu).
+static LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T0: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+static LAST_KICK_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    T0.elapsed().as_millis() as u64
+}
+
+/// A interface desenhou um quadro (chamado a cada atualização da tela).
+pub fn frame_tick() {
+    LAST_FRAME_MS.store(now_ms().max(1), Ordering::Relaxed);
+}
+
+/// Vigia da tela: o eframe pede ao Windows para redesenhar e espera a mensagem de "pintar". Se ela
+/// não chega (acontece quando um jogo em tela cheia fecha por cima da janela), a interface para de
+/// se atualizar para sempre: a imagem fica parada e os cliques não aparecem. Aqui, se a janela está
+/// visível e não desenha nada há um tempo, forçamos o redesenho.
+fn kick_if_stalled() {
+    use windows::Win32::Graphics::Gdi::InvalidateRect;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let last = LAST_FRAME_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return; // ainda abrindo
+    }
+    // Na bandeja ela redesenha a cada 2 s; aberta, a cada 0,25 s.
+    let limit = if is_hidden() { 6000 } else { 1500 };
+    let now = now_ms();
+    if now.saturating_sub(last) < limit {
+        return;
+    }
+    let Some(h) = main_window() else { return };
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return; // minimizada: não precisa desenhar
+        }
+        let _ = InvalidateRect(h, None, false);
+    }
+    if let Some(ctx) = CTX.get() {
+        ctx.request_repaint();
+    }
+    // Registra (no máximo uma vez por minuto) para dar para ver se aconteceu.
+    if now.saturating_sub(LAST_KICK_LOG.load(Ordering::Relaxed)) > 60_000 {
+        LAST_KICK_LOG.store(now, Ordering::Relaxed);
+        crate::logfile::write(&format!("[interface] a tela parou de se atualizar há {:.1} s; redesenho forçado.", now.saturating_sub(last) as f64 / 1000.0));
+    }
+}
+
 /// O ícone da bandeja existe (a janela pode ser escondida sem "sumir" o app).
 pub fn active() -> bool {
     TRAY_HWND.load(Ordering::Relaxed) != 0
@@ -338,6 +386,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             sync_hotkeys(hwnd);
+            kick_if_stalled();
             let nid = notify_data(hwnd, &tooltip());
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             LRESULT(0)

@@ -177,6 +177,12 @@ pub fn clean_game_name(s: &str) -> String {
     t.trim().to_string()
 }
 
+/// Nome do .exe (minúsculo) dono da janela, ex.: "pioneergame.exe".
+pub fn exe_of_window(hwnd: isize) -> Option<String> {
+    let path = exe_path(crate::sources::window_pid(hwnd)?)?;
+    Some(path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase()).filter(|e| !e.is_empty())
+}
+
 fn exe_path(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;

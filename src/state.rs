@@ -72,6 +72,8 @@ pub struct HostStatus {
     pub low_bitrate: u32,
     /// O que os amigos veem no aviso ("jogando ..." ou o título), enviado à sala.
     pub activity: Option<crate::activity::Activity>,
+    /// A janela transmitida fechou (título dela); a transmissão continua esperando ela voltar.
+    pub source_lost: Option<String>,
     /// Último "Chamar amigos": (quando, quantos foram chamados ou -1 se cedo demais, segundos de espera).
     pub called: Option<(std::time::Instant, i32, u32)>,
 }

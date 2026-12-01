@@ -1251,7 +1251,7 @@ impl App {
                 let rec_label = match &st.recording {
                     Some((t, _)) => {
                         let s = t.elapsed().as_secs();
-                        crate::tr!("\u{E46C} Parar gravação ({:02}:{:02})", "\u{E46C} Stop recording ({:02}:{:02})", s / 60, s % 60)
+                        crate::tr!("\u{E46E} Parar gravação ({:02}:{:02})", "\u{E46E} Stop recording ({:02}:{:02})", s / 60, s % 60)
                     }
                     None => crate::i18n::t("\u{E3EE} Gravar").to_string(),
                 };
@@ -1323,6 +1323,19 @@ impl App {
             let warn = warn_color();
             if st.privacy {
                 ui.label(RichText::new(crate::i18n::t("\u{E224} Modo privacidade ligado: os espectadores veem \"Volto já\" (sem imagem e sem som).")).strong().color(pal().live));
+            }
+            if let Some(t) = &st.source_lost {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(crate::tr!(
+                            "\u{E4E0} A janela \"{t}\" fechou. A transmissão volta sozinha quando ela abrir de novo; ou escolha outra fonte na lista acima.",
+                            "\u{E4E0} The window \"{t}\" closed. The stream comes back by itself when it opens again; or pick another source in the list above."
+                        ))
+                        .strong()
+                        .color(warn),
+                    )
+                    .wrap(),
+                );
             }
             if st.recording.is_some() {
                 dot_label(ui, RichText::new(crate::i18n::t("Gravando")).small(), pal().live);
@@ -2466,7 +2479,7 @@ impl App {
             Tab::Friends | Tab::Recordings | Tab::Settings => {}
             Tab::Host => {
                 if self.host_running() {
-                    if big_button(ui, crate::i18n::t("\u{E46C}   Parar transmissão"), pal().live).clicked() {
+                    if big_button(ui, crate::i18n::t("\u{E46E}   Parar transmissão"), pal().live).clicked() {
                         if let Some(t) = &mut self.host_task {
                             t.stop();
                         }
@@ -2479,7 +2492,7 @@ impl App {
                 if self.view_running() {
                     let connected = state::VIEW.lock().unwrap().phase == ViewPhase::Connected;
                     let (label, color) =
-                        if connected { (crate::i18n::t("\u{E46C}   Desconectar"), pal().live) } else { (crate::i18n::t("Cancelar"), pal().widget_hover) };
+                        if connected { (crate::i18n::t("\u{E42A}   Desconectar"), pal().live) } else { (crate::i18n::t("Cancelar"), pal().widget_hover) };
                     if big_button(ui, label, color).clicked() {
                         if let Some(t) = &mut self.view_task {
                             t.stop();
@@ -2924,6 +2937,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Na bandeja ninguém vê a janela: atualiza bem devagar (quase nada de processador).
         ctx.request_repaint_after(Duration::from_millis(if crate::tray::is_hidden() { 2000 } else { 250 }));
+        // Para o vigia da tela (src/tray.rs) saber que a interface continua desenhando.
+        crate::tray::frame_tick();
         // Testes automatizados: começa a transmitir sozinho (com as opções salvas), sem cliques.
         static TEST_AUTOSTART: std::sync::Once = std::sync::Once::new();
         if std::env::var("GAMESTREAM_TEST_AUTOSTART").as_deref() == Ok("host") {

@@ -961,20 +961,71 @@ fn find_vps(b: &[u8]) -> Option<usize> {
 
 /// Acompanha a janela transmitida: se ela mudar de lugar, tamanho ou monitor, publica o novo recorte
 /// (só depois que parar de mexer, para não reiniciar o encoder a cada pixel do arraste).
-async fn track_window(source: &Mutex<Source>, cap_tx: &watch::Sender<Capture>) {
+async fn track_window(source: &Mutex<Source>, cap_tx: &watch::Sender<Capture>, gfx: bool) {
     let mut pending: Option<Capture> = None;
     let mut warned = false;
+    // Janela transmitida e o programa dela (para achar a janela nova se ele for aberto de novo).
+    let mut known: Option<(isize, String)> = None;
+    // A janela fechou: desde quando, e a última procura por uma janela nova do mesmo programa.
+    let mut lost: Option<Instant> = None;
+    let mut last_search = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let src = source.lock().unwrap().clone();
-        let Source::Window { title, .. } = &src else {
+        let Source::Window { title, hwnd } = &src else {
             pending = None;
+            if lost.take().is_some() {
+                state::host(|h| h.source_lost = None);
+            }
             continue;
         };
         let current = cap_tx.borrow().clone();
         if current.hwnd.is_some() {
-            // A captura nativa já acompanha a janela sozinha.
+            // A captura nativa já acompanha a janela sozinha; só falta saber se ela fechou.
             pending = None;
+            if sources::window_alive(*hwnd) {
+                if lost.take().is_some() {
+                    state::host(|h| h.source_lost = None);
+                }
+                if known.as_ref().map(|(h, _)| *h) != Some(*hwnd) {
+                    known = crate::activity::exe_of_window(*hwnd).map(|e| (*hwnd, e));
+                }
+                continue;
+            }
+            if lost.is_none() {
+                lost = Some(Instant::now());
+                log(crate::tr!(
+                    "[janela] \"{title}\" fechou. A transmissão continua e volta sozinha se o programa abrir de novo; ou escolha outra fonte.",
+                    "[window] \"{title}\" closed. The stream keeps going and comes back by itself if the program opens again; or pick another source."
+                ));
+                let t = title.clone();
+                state::host(|h| h.source_lost = Some(t));
+            }
+            // O mesmo programa abriu uma janela nova (ex.: o jogo de novo): volta para ela.
+            if let Some((_, exe)) = known.clone().filter(|_| last_search.elapsed() > Duration::from_secs(2)) {
+                last_search = Instant::now();
+                let found = tokio::task::spawn_blocking(move || {
+                    sources::windows().into_iter().find(|w| {
+                        crate::activity::exe_of_window(w.hwnd).as_deref() == Some(exe.as_str())
+                            && sources::is_plain_window(w.hwnd)
+                            && sources::client_size(w.hwnd).is_some_and(|(cw, ch)| cw >= 640 && ch >= 360)
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(w) = found {
+                    let new_src = Source::Window { hwnd: w.hwnd, title: w.title.clone() };
+                    if let Ok(c) = capture_for(&new_src, gfx) {
+                        log(crate::tr!("[janela] \"{}\" abriu de novo: a transmissão voltou para ela.", "[window] \"{}\" opened again: the stream is back on it.", w.title));
+                        set_live_source(&new_src);
+                        *source.lock().unwrap() = new_src;
+                        let _ = cap_tx.send(c);
+                        lost = None;
+                        state::host(|h| h.source_lost = None);
+                    }
+                }
+            }
             continue;
         }
         match sources::resolve(&src) {
@@ -1667,7 +1718,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     let (cap_tx, cap_rx) = watch::channel(cap.clone());
     let current_source = Mutex::new(o.source.clone());
     set_live_source(&o.source);
-    let tracker = track_window(&current_source, &cap_tx);
+    let tracker = track_window(&current_source, &cap_tx, gfx);
     let follower = follow_game(&current_source, &cap_tx, gfx);
     // Troca de monitor/janela durante a transmissão: o encoder reinicia com a nova fonte e os
     // espectadores continuam conectados (retomam no próximo keyframe).
