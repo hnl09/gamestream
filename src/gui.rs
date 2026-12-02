@@ -146,8 +146,30 @@ pub fn run(join: Option<String>, hidden: bool) -> eframe::Result<()> {
     }) {
         viewport = viewport.with_position([x, y]).with_active(false);
     }
-    let opts = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
+    // Desenho da janela: DirectX 12 (padrão; estável com placas NVIDIA e com jogos entrando e saindo
+    // da tela cheia) ou OpenGL (modo de compatibilidade, em Ajustes, ou se o DirectX falhar).
+    let use_gl = std::env::var("GAMESTREAM_RENDERER").as_deref() == Ok("glow") || crate::settings::opengl_ui();
+    let mut opts = eframe::NativeOptions { viewport, ..Default::default() };
+    if use_gl {
+        opts.renderer = eframe::Renderer::Glow;
+    } else {
+        opts.renderer = eframe::Renderer::Wgpu;
+        opts.wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: eframe::wgpu::Backends::DX12,
+            // A interface é leve: blocos de memória pequenos (o padrão reserva centenas de MB).
+            device_descriptor: std::sync::Arc::new(|_adapter| eframe::wgpu::DeviceDescriptor {
+                label: Some("GameStream"),
+                required_features: eframe::wgpu::Features::default(),
+                required_limits: eframe::wgpu::Limits { max_texture_dimension_2d: 8192, ..Default::default() },
+                memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            }),
+            // Menos quadros na fila: menos memória e resposta mais rápida aos cliques.
+            desired_maximum_frame_latency: Some(1),
+            ..Default::default()
+        };
+    }
+    crate::logfile::write(if use_gl { "[interface] desenho da janela: OpenGL" } else { "[interface] desenho da janela: DirectX 12" });
+    let r = eframe::run_native(
         "GameStream",
         opts,
         Box::new(move |cc| {
@@ -158,10 +180,22 @@ pub fn run(join: Option<String>, hidden: bool) -> eframe::Result<()> {
             app.rt.spawn(crate::link::serve(cc.egui_ctx.clone()));
             crate::tray::start(cc.egui_ctx.clone());
             // Avisa quando alguém das salas recentes começa a transmitir.
-            crate::notify::start(cc.egui_ctx.clone());            std::thread::spawn(crate::settings::apply_autostart_default);
+            crate::notify::start(cc.egui_ctx.clone());
+            std::thread::spawn(crate::settings::apply_autostart_default);
             Ok(Box::new(app))
         }),
-    )
+    );
+    if let (Err(e), false) = (&r, use_gl) {
+        // O DirectX não funcionou nesta máquina: abre de novo com OpenGL (a janela não troca de
+        // método de desenho depois de criada).
+        crate::logfile::write(&format!("[interface] DirectX não funcionou ({e}); abrindo de novo com OpenGL."));
+        crate::tray::remove();
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(std::env::args().skip(1)).env("GAMESTREAM_RENDERER", "glow").spawn();
+        }
+        return Ok(());
+    }
+    r
 }
 
 fn img_json(i: &crate::control::Image) -> serde_json::Value {
@@ -2413,6 +2447,18 @@ impl App {
                 .changed()
             {
                 crate::settings::set_close_to_tray(to_tray);
+            }
+            let mut gl = crate::settings::opengl_ui();
+            if ui
+                .checkbox(&mut gl, crate::tr!("\u{E32E} Modo de compatibilidade da janela (OpenGL)", "\u{E32E} Window compatibility mode (OpenGL)"))
+                .on_hover_text(crate::tr!(
+                    "Desenha a janela do GameStream com OpenGL em vez de DirectX. Use só se a janela ficar branca, preta ou piscando. Vale ao abrir o GameStream de novo.",
+                    "Draws the GameStream window with OpenGL instead of DirectX. Only use it if the window turns white, black or flickers. Takes effect the next time GameStream opens."
+                ))
+                .changed()
+            {
+                crate::settings::set_opengl_ui(gl);
+                state::log(crate::tr!("[interface] vale ao abrir o GameStream de novo.", "[interface] takes effect the next time GameStream opens."));
             }
             let mut a = *self.autostart.get_or_insert_with(crate::settings::autostart);
             if ui

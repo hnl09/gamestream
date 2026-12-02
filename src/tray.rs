@@ -195,6 +195,22 @@ fn kick_if_stalled() {
     }
 }
 
+/// Até quando redesenhar a cada segundo depois de uma mudança de modo da tela.
+static FORCE_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pede ao Windows para redesenhar a janela inteira (com a moldura) e acorda a interface.
+fn force_redraw() {
+    use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE};
+    if let Some(h) = main_window() {
+        unsafe {
+            let _ = RedrawWindow(h, None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+    }
+    if let Some(ctx) = CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
 /// O ícone da bandeja existe (a janela pode ser escondida sem "sumir" o app).
 pub fn active() -> bool {
     TRAY_HWND.load(Ordering::Relaxed) != 0
@@ -384,8 +400,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        // A tela mudou de modo (resolução, jogo entrando/saindo da tela cheia, monitor ligado/desligado):
+        // redesenha já e mais algumas vezes, sem esperar o vigia (com placas NVIDIA a janela pode
+        // ficar branca depois disso).
+        windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
+            FORCE_UNTIL_MS.store(now_ms() + 5000, Ordering::Relaxed);
+            force_redraw();
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_TIMER => {
             sync_hotkeys(hwnd);
+            if now_ms() < FORCE_UNTIL_MS.load(Ordering::Relaxed) {
+                force_redraw();
+            }
             kick_if_stalled();
             let nid = notify_data(hwnd, &tooltip());
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);

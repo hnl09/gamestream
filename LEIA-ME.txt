@@ -60,6 +60,11 @@ TRANSMITIR
   falhar seguidamente, o app troca sozinho para a Windows Graphics Capture.
   Se ainda falhar, use "Tela cheia em janela" (sem bordas) no jogo ou
   transmita a "Janela específica" dele.
+  Se o jogo transmitido fechar, a transmissão continua e volta sozinha
+  quando ele abrir de novo.
+  A janela do GameStream ficou branca, preta ou parada? Ela é desenhada com
+  DirectX e se recupera sozinha; se continuar, ligue em Ajustes o "Modo de
+  compatibilidade da janela (OpenGL)" e abra o GameStream de novo.
 
 ------------------------------------------------------------
 ASSISTIR PELO CELULAR (ANDROID)

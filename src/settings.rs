@@ -46,6 +46,8 @@ struct Extra {
     no_notify_live: bool,
     /// "Iniciar com o Windows" já foi ligado uma vez por padrão (depois vale a escolha do usuário).
     autostart_default: bool,
+    /// Desenhar a janela com OpenGL (modo de compatibilidade) em vez de DirectX.
+    opengl_ui: bool,
 }
 
 const MAX_TRUSTED: usize = 200;
@@ -145,6 +147,7 @@ fn init() {
         x.videos_dir = saved["videos_dir"].as_str().unwrap_or("").to_string();
         x.no_notify_live = saved["notify_live"].as_bool() == Some(false);
         x.autostart_default = saved["autostart_default"].as_bool() == Some(true);
+        x.opengl_ui = saved["opengl_ui"].as_bool() == Some(true);
         x.trusted = saved["trusted"]
             .as_array()
             .map(|a| {
@@ -173,9 +176,9 @@ fn init() {
 }
 
 fn save() {
-    let (notify_live, autostart_default) = {
+    let (notify_live, autostart_default, opengl_ui) = {
         let x = EXTRA.lock().unwrap();
-        (!x.no_notify_live, x.autostart_default)
+        (!x.no_notify_live, x.autostart_default, x.opengl_ui)
     };
     let (nick, recent, prefs, trusted, sounds, show_cams, to_tray, replay, videos_dir) = {
         let x = EXTRA.lock().unwrap();
@@ -201,6 +204,7 @@ fn save() {
         "videos_dir": videos_dir,
         "notify_live": notify_live,
         "autostart_default": autostart_default,
+        "opengl_ui": opengl_ui,
     });
     let p = path();
     if let Some(dir) = p.parent() {
@@ -356,6 +360,18 @@ pub fn apply_autostart_default() {
     if !throwaway_exe() && !autostart() {
         set_autostart(true);
     }
+}
+
+/// Modo de compatibilidade da janela (OpenGL em vez de DirectX). Vale ao abrir o app de novo.
+pub fn opengl_ui() -> bool {
+    init();
+    EXTRA.lock().unwrap().opengl_ui
+}
+
+pub fn set_opengl_ui(on: bool) {
+    init();
+    EXTRA.lock().unwrap().opengl_ui = on;
+    save();
 }
 
 /// Avisar (notificação do Windows) quando alguém das salas recentes começar a transmitir (padrão: sim).
