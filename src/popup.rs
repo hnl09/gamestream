@@ -73,6 +73,9 @@ pub fn show(title: &str, body: &str, code: &str, png: Option<&[u8]>) {
             hInstance: inst.into(),
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+            // Fundo escuro: se o Windows mostrar a janela antes do primeiro desenho, fica escura (e
+            // não branca).
+            hbrBackground: CreateSolidBrush(rgb(0x1e, 0x1f, 0x26)),
             ..Default::default()
         };
         RegisterClassW(&wc); // falha se já registrada: tudo bem
@@ -172,7 +175,21 @@ fn close_box(w: i32) -> RECT {
 
 fn paint(hwnd: HWND) {
     let guard = CURRENT.lock().unwrap();
-    let Some(s) = guard.as_ref().filter(|s| s.hwnd == hwnd.0 as isize) else { return };
+    let Some(s) = guard.as_ref().filter(|s| s.hwnd == hwnd.0 as isize) else {
+        // Sem conteúdo (ainda): pinta só o fundo. Sem BeginPaint/EndPaint o Windows pediria para
+        // pintar de novo para sempre, e a janela ficaria branca.
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let bg = CreateSolidBrush(rgb(0x1e, 0x1f, 0x26));
+            FillRect(hdc, &rc, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+            let _ = EndPaint(hwnd, &ps);
+        }
+        return;
+    };
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);

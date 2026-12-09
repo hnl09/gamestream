@@ -118,6 +118,8 @@ pub fn show_main() {
             let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(h);
         }
+        // De volta à barra de tarefas: garante o ícone (e o fundo) de novo.
+        polish_main_window(None);
     }
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
@@ -144,6 +146,51 @@ pub fn hide_main() {
             let _ = SetWindowPos(h, None, PARK, PARK, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         }
+    }
+}
+
+/// Cor de fundo do tema (0xRRGGBB) para o que o Windows mostra antes do primeiro desenho.
+static WINDOW_BG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x121316);
+
+/// Acerta a "aparência de sistema" da janela principal: o ícone grande e o pequeno do .exe (a
+/// barra de tarefas usa o grande; sem ele o botão e a miniatura ficavam em branco) e um fundo
+/// escuro da cor do tema (sem ele, qualquer instante antes do desenho aparece branco).
+/// `bg` = cor de fundo do tema, ou None para manter a última.
+pub fn polish_main_window(bg: Option<(u8, u8, u8)>) {
+    use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetClassLongPtrW, GCLP_HBRBACKGROUND, GCLP_HICON, GCLP_HICONSM, SM_CXICON, SM_CYICON, WM_SETICON,
+    };
+    if let Some((r, g, b)) = bg {
+        WINDOW_BG.store((r as u32) << 16 | (g as u32) << 8 | b as u32, Ordering::Relaxed);
+    }
+    let Some(h) = main_window() else { return };
+    unsafe {
+        // Carregados uma vez só (os mesmos ícones servem para sempre).
+        static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+        let (big, small) = *ICONS.get_or_init(|| {
+            let inst = GetModuleHandleW(None).unwrap_or_default();
+            let load = |w: i32, hh: i32| {
+                LoadImageW(inst, PCWSTR(1 as *const u16), IMAGE_ICON, w, hh, LR_DEFAULTCOLOR).map(|i| i.0 as isize).unwrap_or(0)
+            };
+            (load(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)), load(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)))
+        });
+        if big != 0 {
+            let _ = PostMessageW(h, WM_SETICON, WPARAM(1), LPARAM(big));
+            SetClassLongPtrW(h, GCLP_HICON, big);
+        }
+        if small != 0 {
+            let _ = PostMessageW(h, WM_SETICON, WPARAM(0), LPARAM(small));
+            SetClassLongPtrW(h, GCLP_HICONSM, small);
+        }
+        // Um pincel por cor (troca de tema cria outro; os antigos são poucos).
+        let c = WINDOW_BG.load(Ordering::Relaxed);
+        static LAST_BRUSH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        if LAST_BRUSH.swap(c as u64, Ordering::Relaxed) == c as u64 {
+            return;
+        }
+        let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF((c >> 16) & 0xff | (c & 0xff00) | (c & 0xff) << 16));
+        SetClassLongPtrW(h, GCLP_HBRBACKGROUND, brush.0 as isize);
     }
 }
 

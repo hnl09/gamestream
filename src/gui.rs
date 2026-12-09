@@ -285,6 +285,8 @@ fn setup_style(ctx: &egui::Context) {
     v.widgets.hovered.rounding = egui::Rounding::same(p.radius * 0.6);
     v.widgets.active.rounding = egui::Rounding::same(p.radius * 0.6);
     ctx.set_visuals(v);
+    // Fundo e ícones da janela no Windows (na troca de tema; na abertura, no primeiro quadro).
+    crate::tray::polish_main_window(Some((p.bg.r(), p.bg.g(), p.bg.b())));
 
     let mut style = (*ctx.style()).clone();
     use egui::{FontId, TextStyle};
@@ -2985,6 +2987,20 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(if crate::tray::is_hidden() { 2000 } else { 250 }));
         // Para o vigia da tela (src/tray.rs) saber que a interface continua desenhando.
         crate::tray::frame_tick();
+        // No primeiro quadro a janela já existe: ícones e fundo de sistema (ver polish_main_window).
+        static POLISHED: std::sync::Once = std::sync::Once::new();
+        POLISHED.call_once(|| crate::tray::polish_main_window(None));
+        // Testes automatizados: quantos quadros a interface desenha (a cada 2 s, no log).
+        if std::env::var_os("GAMESTREAM_TEST_FRAMES").is_some() {
+            static FRAMES: std::sync::Mutex<(u32, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
+            let mut f = FRAMES.lock().unwrap();
+            f.0 += 1;
+            let since = *f.1.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= Duration::from_secs(2) {
+                crate::logfile::write(&format!("[teste] {} quadros em 2 s (bandeja: {})", f.0, crate::tray::is_hidden()));
+                *f = (0, Some(std::time::Instant::now()));
+            }
+        }
         // Testes automatizados: começa a transmitir sozinho (com as opções salvas), sem cliques.
         static TEST_AUTOSTART: std::sync::Once = std::sync::Once::new();
         if std::env::var("GAMESTREAM_TEST_AUTOSTART").as_deref() == Ok("host") {
