@@ -192,7 +192,7 @@ fn main() {
         // Já aberto (talvez escondido na bandeja): mostra aquele em vez de abrir outro. Depois de uma
         // atualização, o app antigo está fechando: não manda nada para ele.
         // Reaberto pelo próprio app (DirectX falhou -> OpenGL): o anterior está fechando.
-        if updater::just_updated_to().is_none() && std::env::var("GAMESTREAM_RENDERER").is_err() && link::forward_to_running("show") {
+        if updater::just_updated_to().is_none() && std::env::var("GAMESTREAM_RENDERER").is_err() && std::env::var("GAMESTREAM_RECOVER").is_err() && link::forward_to_running("show") {
             return;
         }
         updater::cleanup_old();

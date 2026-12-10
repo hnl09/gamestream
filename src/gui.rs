@@ -146,6 +146,7 @@ pub fn run(join: Option<String>, hidden: bool) -> eframe::Result<()> {
     }) {
         viewport = viewport.with_position([x, y]).with_active(false);
     }
+    install_gpu_recovery();
     // Desenho da janela: DirectX 12 (padrão; estável com placas NVIDIA e com jogos entrando e saindo
     // da tela cheia) ou OpenGL (modo de compatibilidade, em Ajustes, ou se o DirectX falhar).
     let use_gl = std::env::var("GAMESTREAM_RENDERER").as_deref() == Ok("glow") || crate::settings::opengl_ui();
@@ -196,6 +197,72 @@ pub fn run(join: Option<String>, hidden: bool) -> eframe::Result<()> {
         return Ok(());
     }
     r
+}
+
+/// A placa de vídeo pode ser reiniciada pelo Windows (o driver para de responder e volta: "TDR").
+/// Todo programa que desenha nela perde o acesso; aqui isso aparecia como "Parent device is lost" e
+/// o GameStream fechava. Agora ele reabre sozinho e retoma o que fazia: continua transmitindo, ou
+/// volta para a sala que estava assistindo.
+fn install_gpu_recovery() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let msg = info.to_string().to_ascii_lowercase();
+        let lost = ["device is lost", "device lost", "devicelost", "device_removed", "device removed", "device hung", "device_reset"]
+            .iter()
+            .any(|k| msg.contains(k));
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !lost || ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // O que estava acontecendo (sem esperar por travas: o app está caindo).
+        let hosting = state::HOST.try_lock().map(|h| h.invite.is_some()).unwrap_or(false);
+        let watching = state::VIEW.try_lock().map(|v| v.phase == ViewPhase::Connected).unwrap_or(false);
+        let resume = if hosting {
+            "host".to_string()
+        } else if watching {
+            crate::settings::recent().first().map(|r| format!("view:{}", r.code)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        crate::logfile::write(&format!(
+            "[interface] a placa de vídeo foi reiniciada pelo Windows; reabrindo o GameStream{}.",
+            if resume.is_empty() { String::new() } else { format!(" (retomando: {resume})") }
+        ));
+        if let Ok(exe) = std::env::current_exe() {
+            let mut args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--tray").collect();
+            if crate::tray::is_hidden() {
+                args.push("--tray".into());
+            }
+            let _ = std::process::Command::new(exe)
+                .args(args)
+                .env("GAMESTREAM_RECOVER", &resume)
+                .env("GAMESTREAM_RECOVER_PID", std::process::id().to_string())
+                .spawn();
+        }
+        crate::tray::remove();
+        // Sai sem a janela de "o programa parou de funcionar": a cópia nova já está abrindo.
+        std::process::exit(3);
+    }));
+}
+
+/// Aberto pela recuperação acima: espera a cópia antiga fechar (ela segura a porta da
+/// transmissão) e diz o que retomar.
+fn take_recovery() -> Option<String> {
+    let what = std::env::var("GAMESTREAM_RECOVER").ok()?;
+    std::env::remove_var("GAMESTREAM_RECOVER");
+    if let Some(pid) = std::env::var("GAMESTREAM_RECOVER_PID").ok().and_then(|p| p.parse::<u32>().ok()) {
+        std::env::remove_var("GAMESTREAM_RECOVER_PID");
+        for _ in 0..50 {
+            let alive = crate::procaudio::processes().iter().any(|p| p.pid == pid);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    crate::logfile::write(&format!("[interface] GameStream reaberto depois que a placa de vídeo reiniciou{}.", if what.is_empty() { String::new() } else { format!("; retomando ({what})") }));
+    Some(what)
 }
 
 fn img_json(i: &crate::control::Image) -> serde_json::Value {
@@ -2999,6 +3066,28 @@ impl eframe::App for App {
             if since.elapsed() >= Duration::from_secs(2) {
                 crate::logfile::write(&format!("[teste] {} quadros em 2 s (bandeja: {})", f.0, crate::tray::is_hidden()));
                 *f = (0, Some(std::time::Instant::now()));
+            }
+        }
+        // Reaberto depois que a placa de vídeo reiniciou: retoma a transmissão ou a sala.
+        static RECOVER: std::sync::Once = std::sync::Once::new();
+        RECOVER.call_once(|| match take_recovery().as_deref() {
+            Some("host") => {
+                self.tab = Tab::Host;
+                self.start_host();
+            }
+            Some(v) if v.starts_with("view:") => {
+                *crate::link::PENDING.lock().unwrap() = Some(v[5..].to_string());
+            }
+            _ => {}
+        });
+        // Testes automatizados: simula a placa de vídeo reiniciando ("device lost") depois de N s.
+        if let Some(secs) = std::env::var("GAMESTREAM_TEST_GPU_LOST").ok().and_then(|s| s.parse::<u64>().ok()) {
+            static T: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            if T.get_or_init(std::time::Instant::now).elapsed() > Duration::from_secs(secs) {
+                // A cópia reaberta não deve simular de novo nem começar outra transmissão de teste.
+                std::env::remove_var("GAMESTREAM_TEST_GPU_LOST");
+                std::env::remove_var("GAMESTREAM_TEST_AUTOSTART");
+                panic!("Error in Queue::submit: Validation Error\n\nCaused by:\n  Parent device is lost (teste)");
             }
         }
         // Testes automatizados: começa a transmitir sozinho (com as opções salvas), sem cliques.
