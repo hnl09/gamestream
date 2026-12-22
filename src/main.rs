@@ -6,6 +6,7 @@ mod audio;
 mod avatar;
 mod cam;
 mod camgrid;
+mod clip;
 mod control;
 mod follow;
 mod logfile;
@@ -19,7 +20,6 @@ mod net;
 mod notify;
 mod popup;
 mod procaudio;
-mod remote;
 mod record;
 mod room;
 mod settings;
@@ -77,9 +77,6 @@ enum Cmd {
         /// Não usar o servidor de encontro (sem código de sala nem conexão automática)
         #[arg(long)]
         no_room: bool,
-        /// Áudio sem compressão (PCM) em vez de Opus 160 kbps
-        #[arg(long)]
-        pcm: bool,
         /// Não abrir a janela de pré-visualização
         #[arg(long)]
         no_preview: bool,
@@ -304,7 +301,7 @@ fn cli() -> Result<()> {
             });
             Ok(())
         }
-        Cmd::Host { port, bitrate, auto, fps, monitor, window, encoder, no_audio, audio, mic, no_upnp, no_room, pcm, no_preview, approval, follow_game, password, ffmpeg } => {
+        Cmd::Host { port, bitrate, auto, fps, monitor, window, encoder, no_audio, audio, mic, no_upnp, no_room, no_preview, approval, follow_game, password, ffmpeg } => {
             if no_preview {
                 host::set_preview(false);
             }
@@ -331,7 +328,6 @@ fn cli() -> Result<()> {
                 upnp: !no_upnp,
                 room: !no_room,
                 approval,
-                audio_pcm: pcm,
                 ffmpeg,
             };
             // Códigos de resposta (GS-R-...) colados no terminal liberam espectadores.
@@ -390,20 +386,6 @@ fn cli() -> Result<()> {
                         cam::unhide(n.trim());
                     } else if code == "stop" {
                         host::request_stop();
-                    } else if code == "revoke" {
-                        host::revoke_all_control();
-                    } else if let Some(rest) = code.strip_prefix("allow ") {
-                        // "allow <nome ou IP> <pad|kbm|both>": libera o controle remoto de um espectador.
-                        let (who, what) = rest.trim().rsplit_once(' ').unwrap_or((rest.trim(), "both"));
-                        let bits = match what {
-                            "pad" => control::CTL_PAD,
-                            "kbm" => control::CTL_KBM,
-                            _ => control::CTL_PAD | control::CTL_KBM,
-                        };
-                        match host::find_viewer(who) {
-                            Some(k) => host::set_control(&k, bits),
-                            None => state::log(crate::tr!("nenhum espectador \"{who}\"", "no viewer \"{who}\"")),
-                        }
                     } else if let Some(t) = code.strip_prefix("window ") {
                         match sources::find_window(t.trim()) {
                             Some(w) => {
@@ -423,7 +405,7 @@ fn cli() -> Result<()> {
         }
         Cmd::View { invite, password, mpv, audio_out } => {
             let opts = viewer::ViewOpts { invite, password, mpv, audio_device: audio_out };
-            // Terminal: "chat <texto>", "react <reação>", "control pad|kbm|both|off".
+            // Terminal: "chat <texto>", "react <reação>".
             std::thread::spawn(|| {
                 let mut line = String::new();
                 while std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
@@ -436,6 +418,8 @@ fn cli() -> Result<()> {
                         viewer::send_chat(t);
                     } else if let Some(r) = cmd.strip_prefix("react ") {
                         viewer::send_react(r.trim());
+                    } else if cmd == "clip" {
+                        clip::save();
                     } else if cmd == "cam on" {
                         viewer::set_camera(Some(String::new()));
                     } else if cmd == "cam off" {
@@ -444,14 +428,6 @@ fn cli() -> Result<()> {
                         cam::hide(n.trim());
                     } else if let Some(n) = cmd.strip_prefix("cam show ") {
                         cam::unhide(n.trim());
-                    } else if let Some(c) = cmd.strip_prefix("control ") {
-                        let (pad, kbm) = match c.trim() {
-                            "pad" => (true, false),
-                            "kbm" => (false, true),
-                            "off" => (false, false),
-                            _ => (true, true),
-                        };
-                        viewer::request_control(pad, kbm);
                     }
                     line.clear();
                 }

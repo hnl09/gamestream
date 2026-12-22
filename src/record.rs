@@ -26,7 +26,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Duração do replay instantâneo.
 pub const REPLAY_SECS: u64 = 30;
 /// Limite de memória do replay (vídeo), para bitrates muito altos.
-const REPLAY_MAX_BYTES: usize = 220 << 20;
+pub const REPLAY_MAX_BYTES: usize = 220 << 20;
 
 // ---------------------------------------------------------------------------------------------
 // Quadros (access units) HEVC a partir dos pedaços que saem do encoder
@@ -248,7 +248,7 @@ pub fn default_videos_dir() -> PathBuf {
     base.join("GameStream")
 }
 
-fn file_name(prefix: &str) -> PathBuf {
+pub fn file_name(prefix: &str) -> PathBuf {
     let now = chrono_like_now();
     let dir = videos_dir();
     let _ = std::fs::create_dir_all(&dir);

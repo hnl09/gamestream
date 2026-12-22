@@ -1,13 +1,11 @@
-//! Canal de controle entre espectador e transmissor: nomes, chat, reações e controle remoto.
+//! Canal de controle entre espectador e transmissor: nomes, chat, reações, apontar e desenhar.
 //!
 //! Logo após a senha, o espectador abre um stream bidirecional e os dois lados trocam mensagens JSON,
 //! uma por linha:
-//!   espectador → transmissor: hello {name, token?}, chat {text}, react {r}, control_req {pad, kbm},
-//!                             key {sc, ext, down}, mbtn {b, down}, wheel {d, h}
+//!   espectador → transmissor: hello {name, token?}, chat {text}, react {r}, ping {x, y}, draw {pts}
 //!   transmissor → espectador: welcome {host, token}, chat {from, text}, react {from, r},
-//!                             control {pad, kbm}, notice {text}
-//! O estado do controle (gamepad) e o movimento do mouse vão por datagramas QUIC (não confiáveis, o
-//! mais recente vale): perder um deles não atrasa os seguintes.
+//!                             ping, draw, roster, notice {text}
+//! Mensagens desconhecidas são ignoradas (versões antigas ainda podem pedir para jogar, por exemplo).
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -17,17 +15,8 @@ use serde_json::{json, Value};
 pub const PROTOCOL: u32 = 1;
 pub const MIN_PROTOCOL: u32 = 1;
 
-/// Datagrama: estado completo do controle (13 bytes).
-pub const DG_PAD: u8 = 1;
-/// Datagrama: movimento relativo do mouse (dx, dy em i16).
-pub const DG_MOUSE: u8 = 2;
-
 /// Reações rápidas (teclas 1 a 6 na janela do vídeo).
 pub const REACTIONS: [&str; 6] = ["👍", "😂", "🔥", "❤", "😮", "GG"];
-
-/// Permissões de controle remoto (bits).
-pub const CTL_PAD: u8 = 1;
-pub const CTL_KBM: u8 = 2;
 
 /// Mensagem de chat ou reação, já com o nome de quem enviou.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,57 +171,6 @@ pub async fn send(w: &mut quinn::SendStream, v: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Estado de um controle no formato XInput.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Pad {
-    pub buttons: u16,
-    pub lt: u8,
-    pub rt: u8,
-    pub lx: i16,
-    pub ly: i16,
-    pub rx: i16,
-    pub ry: i16,
-}
-
-impl Pad {
-    pub fn encode(&self) -> [u8; 13] {
-        let mut b = [0u8; 13];
-        b[0] = DG_PAD;
-        b[1..3].copy_from_slice(&self.buttons.to_le_bytes());
-        b[3] = self.lt;
-        b[4] = self.rt;
-        b[5..7].copy_from_slice(&self.lx.to_le_bytes());
-        b[7..9].copy_from_slice(&self.ly.to_le_bytes());
-        b[9..11].copy_from_slice(&self.rx.to_le_bytes());
-        b[11..13].copy_from_slice(&self.ry.to_le_bytes());
-        b
-    }
-
-    pub fn decode(b: &[u8]) -> Option<Pad> {
-        if b.len() != 13 || b[0] != DG_PAD {
-            return None;
-        }
-        let i = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
-        Some(Pad { buttons: u16::from_le_bytes([b[1], b[2]]), lt: b[3], rt: b[4], lx: i(5), ly: i(7), rx: i(9), ry: i(11) })
-    }
-}
-
-pub fn encode_mouse(dx: i32, dy: i32) -> [u8; 5] {
-    let (dx, dy) = (dx.clamp(-32768, 32767) as i16, dy.clamp(-32768, 32767) as i16);
-    let mut b = [0u8; 5];
-    b[0] = DG_MOUSE;
-    b[1..3].copy_from_slice(&dx.to_le_bytes());
-    b[3..5].copy_from_slice(&dy.to_le_bytes());
-    b
-}
-
-pub fn decode_mouse(b: &[u8]) -> Option<(i32, i32)> {
-    if b.len() != 5 || b[0] != DG_MOUSE {
-        return None;
-    }
-    Some((i16::from_le_bytes([b[1], b[2]]) as i32, i16::from_le_bytes([b[3], b[4]]) as i32))
-}
-
 /// Chave que identifica este PC para um transmissor (para ele lembrar que já aprovou você).
 /// Derivada de um segredo local e da identidade do transmissor: cada transmissor recebe uma chave
 /// diferente, então um não consegue usar a sua chave para se passar por você com outro.
@@ -251,26 +189,9 @@ pub fn key_hash(key: &str) -> String {
     Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Descrição das permissões ("controle", "teclado e mouse", ...).
-pub fn ctl_desc(bits: u8) -> String {
-    match (bits & CTL_PAD != 0, bits & CTL_KBM != 0) {
-        (true, true) => crate::i18n::t("controle + teclado e mouse").into(),
-        (true, false) => crate::i18n::t("controle").into(),
-        (false, true) => crate::i18n::t("teclado e mouse").into(),
-        _ => crate::i18n::t("nada").into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pad_roundtrip() {
-        let p = Pad { buttons: 0x9013, lt: 200, rt: 7, lx: -32768, ly: 32767, rx: 123, ry: -456 };
-        assert_eq!(Pad::decode(&p.encode()), Some(p));
-        assert_eq!(decode_mouse(&encode_mouse(-5, 70000)), Some((-5, 32767)));
-    }
 
     #[test]
     fn ping_roundtrip() {

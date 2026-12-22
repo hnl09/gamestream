@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -24,8 +24,8 @@ use tokio::{
 
 use crate::{
     audio,
-    control::{self, ChatMsg, CTL_KBM, CTL_PAD},
-    invite, net, remote,
+    control::{self, ChatMsg},
+    invite, net,
     sources::{self, Capture, Source},
     state::{self, log},
 };
@@ -48,10 +48,10 @@ static BANNED: std::sync::LazyLock<Mutex<std::collections::HashSet<std::net::IpA
 
 /// Chat da transmissão atual (mensagens do transmissor e de todos os espectadores).
 static CHAT: std::sync::LazyLock<Mutex<Option<broadcast::Sender<ChatMsg>>>> = std::sync::LazyLock::new(|| Mutex::new(None));
-/// Tokens de reconexão (quem já foi aprovado volta sem passar pela sala de espera) → controle liberado.
-static TOKENS: std::sync::LazyLock<Mutex<HashMap<String, u8>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Controle remoto de cada espectador conectado (chave = endereço).
-static REMOTE: std::sync::LazyLock<Mutex<HashMap<String, RemoteSlot>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Tokens de reconexão: quem já foi aprovado volta sem passar pela sala de espera.
+static TOKENS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+/// Espectadores conectados (chave = endereço): o que é preciso para removê-los.
+static SLOTS: std::sync::LazyLock<Mutex<HashMap<String, Slot>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Quem está na transmissão (transmissor + espectadores aprovados), com avatar. Toda mudança vai
 /// para todos pelo canal ROSTER.
@@ -68,7 +68,7 @@ fn roster_json() -> serde_json::Value {
         .lock()
         .unwrap()
         .iter()
-        .map(|e| serde_json::json!({ "id": e.m.id, "name": e.m.name, "host": e.m.host, "ctl": e.m.ctl, "cam": e.m.cam }))
+        .map(|e| serde_json::json!({ "id": e.m.id, "name": e.m.name, "host": e.m.host, "cam": e.m.cam }))
         .collect();
     serde_json::json!({ "t": "roster", "list": list })
 }
@@ -89,15 +89,11 @@ fn avatar_msg(id: &str, png: &[u8]) -> serde_json::Value {
     serde_json::json!({ "t": "avatar", "id": id, "png": crate::avatar::to_b64(png) })
 }
 
-struct RemoteSlot {
-    id: String,
+struct Slot {
     /// Hash da chave do espectador (para esquecê-lo ao remover).
     trust: Option<String>,
     name: String,
     token: String,
-    granted: Arc<AtomicU8>,
-    /// Avisa a tarefa do espectador que a permissão mudou (com um aviso opcional para ele).
-    notify: tokio::sync::mpsc::UnboundedSender<Option<String>>,
 }
 
 // ---------- câmeras ----------
@@ -355,43 +351,15 @@ pub fn send_ping(x: f32, y: f32) {
     }
 }
 
-/// Libera (ou revoga, com 0) o controle remoto de um espectador. `bits` = CTL_PAD | CTL_KBM.
-pub fn set_control(key: &str, bits: u8) {
-    let remote = REMOTE.lock().unwrap();
-    let Some(slot) = remote.get(key) else { return };
-    slot.granted.store(bits, Ordering::Relaxed);
-    TOKENS.lock().unwrap().insert(slot.token.clone(), bits);
-    let _ = slot.notify.send(None);
-    if let Some(e) = MEMBERS.lock().unwrap().iter_mut().find(|e| e.m.id == slot.id) {
-        e.m.ctl = bits;
-    }
-    publish_roster();
-    if bits == 0 {
-        log(crate::tr!("[controle] controle de {} revogado", "[control] {}'s control revoked", slot.name));
-    } else {
-        log(crate::tr!("[controle] {} pode jogar com: {}", "[control] {} may play with: {}", slot.name, control::ctl_desc(bits)));
-    }
-}
-
 /// Chave de um espectador conectado pelo nome ou pelo IP (comandos do terminal).
 pub fn find_viewer(who: &str) -> Option<String> {
     let who = who.trim();
-    REMOTE
+    SLOTS
         .lock()
         .unwrap()
         .iter()
-        .find(|(key, slot)| {
-            slot.name == who || key.parse::<SocketAddr>().is_ok_and(|a| a.ip().to_canonical().to_string() == who)
-        })
+        .find(|(key, slot)| slot.name == who || key.parse::<SocketAddr>().is_ok_and(|a| a.ip().to_canonical().to_string() == who))
         .map(|(key, _)| key.clone())
-}
-
-/// Revoga o controle remoto de todos os espectadores.
-pub fn revoke_all_control() {
-    let keys: Vec<String> = REMOTE.lock().unwrap().iter().filter(|(_, s)| s.granted.load(Ordering::Relaxed) != 0).map(|(k, _)| k.clone()).collect();
-    for k in keys {
-        set_control(&k, 0);
-    }
 }
 
 /// Aprova (true) ou recusa (false) um espectador na sala de espera.
@@ -403,8 +371,7 @@ pub fn decide(id: u64, approve: bool) {
 
 /// Remove um espectador conectado e bloqueia o endereço dele até o fim da transmissão.
 pub fn kick(key: &str) {
-    if let Some(slot) = REMOTE.lock().unwrap().get(key) {
-        slot.granted.store(0, Ordering::Relaxed);
+    if let Some(slot) = SLOTS.lock().unwrap().get(key) {
         TOKENS.lock().unwrap().remove(&slot.token);
         // Removido: deixa de entrar direto nas próximas transmissões.
         if let Some(h) = &slot.trust {
@@ -597,6 +564,7 @@ async fn run_preview(vtx: &broadcast::Sender<VideoChunk>) -> Result<()> {
                     e = ev_rx.recv() => match e {
                         Some(crate::viewer::OverlayEv::Chat(t)) => send_chat(&t),
                         Some(crate::viewer::OverlayEv::React(r)) => send_react(&r),
+                        Some(crate::viewer::OverlayEv::Clip) => save_replay(),
                         Some(crate::viewer::OverlayEv::Ping(x, y)) => send_ping(x, y),
                         Some(crate::viewer::OverlayEv::Draw(pts)) => send_draw(pts),
                         None => break,
@@ -667,8 +635,6 @@ pub struct HostOpts {
     pub room: bool,
     /// Sala de espera: cada espectador precisa ser aprovado antes de receber a transmissão.
     pub approval: bool,
-    /// Áudio sem compressão (PCM, ~1,5 Mbps por espectador) em vez de Opus (~0,16 Mbps).
-    pub audio_pcm: bool,
     pub ffmpeg: String,
 }
 
@@ -710,9 +676,6 @@ struct Viewer {
     name: String,
     id: String,
     version: String,
-    /// Controle remoto pedido / liberado (bits CTL_PAD | CTL_KBM).
-    wants: Arc<AtomicU8>,
-    granted: Arc<AtomicU8>,
     /// Recebendo a versão leve (720p30) por ter a conexão mais fraca que a dos outros.
     low: Arc<AtomicBool>,
     /// O próprio espectador pediu a versão leve ("economizar dados").
@@ -1542,12 +1505,12 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     } else {
         let (src, desc) = resolve_audio(&o);
         let mic = o.mic.clone().map(|d| (d, 1.0));
-        let started = match audio::start_capture(atx.clone(), src, mic.clone(), !o.audio_pcm) {
+        let started = match audio::start_capture(atx.clone(), src, mic.clone(), true) {
             Ok(v) => Ok(v),
             Err(e) => {
                 // Captura por processo indisponível (Windows antigo?): cai para o som do PC todo.
                 log(crate::tr!("Áudio: captura por aplicativo indisponível ({e:#}); usando todo o áudio do sistema.", "Audio: per-application capture unavailable ({e:#}); using all system audio."));
-                audio::start_capture(atx.clone(), audio::CaptureSource::Output(None), mic, !o.audio_pcm)
+                audio::start_capture(atx.clone(), audio::CaptureSource::Output(None), mic, true)
             }
         };
         match started {
@@ -1686,7 +1649,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     });
     let my_avatar = crate::avatar::load();
     *MEMBERS.lock().unwrap() = vec![MemberEntry {
-        m: state::Member { id: "h".into(), name: crate::settings::nick(), host: true, ctl: 0, cam: false },
+        m: state::Member { id: "h".into(), name: crate::settings::nick(), host: true, cam: false },
         avatar: my_avatar.clone(),
     }];
     state::host(|h| {
@@ -1750,13 +1713,13 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
         let ep = ep.clone();
         let viewers = viewers.clone();
         let password = o.password.clone();
-        let (approval, opus) = (o.approval, !o.audio_pcm);
+        let approval = o.approval;
         async move {
             while let Some(inc) = ep.accept().await {
                 let (vtx, atx, viewers, password) = (vtx.clone(), atx.clone(), viewers.clone(), password.clone());
                 let (chat_tx, vtx_low) = (chat_tx.clone(), vtx_low.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = handle_viewer(inc, vtx, vtx_low, atx, chat_tx, audio_fmt, opus, approval, password, viewers).await {
+                    if let Err(e) = handle_viewer(inc, vtx, vtx_low, atx, chat_tx, audio_fmt, approval, password, viewers).await {
                         log(crate::tr!("[espectador] {e:#}", "[viewer] {e:#}"));
                     }
                 });
@@ -1792,8 +1755,6 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
                             ping_ms: s.path.rtt.as_millis() as u32,
                             loss: if sent > 0 { (cur.1 - p.1) as f64 * 100.0 / sent as f64 } else { 0.0 },
                             mbps: (cur.0 - p.0) as f64 * 8.0 / 2.0 / 1e6,
-                            wants: vw.wants.load(Ordering::Relaxed),
-                            granted: vw.granted.load(Ordering::Relaxed),
                             version: vw.version.clone(),
                             low: vw.low.load(Ordering::Relaxed),
                         }
@@ -1907,7 +1868,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     CAMHUB.lock().unwrap().clear();
     MEMBERS.lock().unwrap().clear();
     TOKENS.lock().unwrap().clear();
-    REMOTE.lock().unwrap().clear();
+    SLOTS.lock().unwrap().clear();
     crate::viewer::cleanup_osd_avatars();
     ep.close(5u32.into(), b"transmissao encerrada pelo host");
     if let Some(m) = &mapping {
@@ -1938,7 +1899,6 @@ async fn handle_viewer(
     atx: broadcast::Sender<Bytes>,
     chat_tx: broadcast::Sender<ChatMsg>,
     audio_fmt: Option<(u32, u16)>,
-    opus: bool,
     approval: bool,
     password: Option<String>,
     viewers: Viewers,
@@ -1964,7 +1924,7 @@ async fn handle_viewer(
         }
     }
 
-    // Canal de controle (nome, chat, controle remoto). Espectadores de versões antigas não o abrem.
+    // Canal de controle (nome, chat, reações). Espectadores de versões antigas não o abrem.
     let mut ctl: Option<(quinn::SendStream, tokio::io::Lines<BufReader<quinn::RecvStream>>)> = None;
     let mut name = shown.to_string();
     let mut token_in: Option<String> = None;
@@ -2001,20 +1961,20 @@ async fn handle_viewer(
     }
 
     // Quem já foi aprovado nesta transmissão e caiu volta direto (sem sala de espera).
-    let returning = token_in.as_ref().and_then(|t| TOKENS.lock().unwrap().get(t).copied());
-    let token = match (&token_in, returning) {
-        (Some(t), Some(_)) => t.clone(),
+    let returning = token_in.as_ref().is_some_and(|t| TOKENS.lock().unwrap().contains(t));
+    let token = match &token_in {
+        Some(t) if returning => t.clone(),
         _ => new_token(),
     };
 
     // Já aprovado numa transmissão anterior: entra direto.
     let trusted = trust_hash.as_deref().is_some_and(crate::settings::is_trusted);
-    if approval && returning.is_none() && trusted {
+    if approval && !returning && trusted {
         log(crate::tr!("[espectador] {who} entrou direto (já aprovado antes)", "[viewer] {who} joined directly (approved before)"));
     }
 
     // Sala de espera: aguarda o transmissor aprovar (até 2 minutos).
-    if approval && returning.is_none() && !trusted {
+    if approval && !returning && !trusted {
         let id = NEXT_PENDING.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
         DECISIONS.lock().unwrap().insert(id, tx);
@@ -2039,11 +1999,10 @@ async fn handle_viewer(
             crate::settings::trust(h, &name);
         }
     }
-    let granted_bits = returning.unwrap_or(0);
-    TOKENS.lock().unwrap().insert(token.clone(), granted_bits);
+    TOKENS.lock().unwrap().insert(token.clone());
     let member_id = format!("v{}", NEXT_MEMBER.fetch_add(1, Ordering::Relaxed));
     MEMBERS.lock().unwrap().push(MemberEntry {
-        m: state::Member { id: member_id.clone(), name: name.clone(), host: false, ctl: granted_bits, cam: false },
+        m: state::Member { id: member_id.clone(), name: name.clone(), host: false, cam: false },
         avatar: avatar.clone(),
     });
     if let Some(a) = &avatar {
@@ -2058,11 +2017,8 @@ async fn handle_viewer(
 
     let lagged = Arc::new(AtomicU64::new(0));
     let stalled_ms = Arc::new(AtomicU64::new(0));
-    let wants = Arc::new(AtomicU8::new(0));
-    let granted = Arc::new(AtomicU8::new(granted_bits));
     let low = Arc::new(AtomicBool::new(false));
     let low_req = Arc::new(AtomicBool::new(false));
-    let (perm_tx, mut perm_rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
     conn.set_send_window(net::send_window_for(state::host(|h| h.bitrate)));
     viewers.lock().unwrap().insert(
         addr,
@@ -2073,18 +2029,13 @@ async fn handle_viewer(
             name: name.clone(),
             id: member_id.clone(),
             version: version.clone(),
-            wants: wants.clone(),
-            granted: granted.clone(),
             low: low.clone(),
             low_req: low_req.clone(),
         },
     );
     CONNS.lock().unwrap().insert(addr.to_string(), conn.clone());
-    REMOTE.lock().unwrap().insert(
-        addr.to_string(),
-        RemoteSlot { id: member_id.clone(), trust: trust_hash.clone(), name: name.clone(), token: token.clone(), granted: granted.clone(), notify: perm_tx.clone() },
-    );
-    if returning.is_some() {
+    SLOTS.lock().unwrap().insert(addr.to_string(), Slot { trust: trust_hash.clone(), name: name.clone(), token: token.clone() });
+    if returning {
         log(crate::tr!("[espectador] + {who} reconectado", "[viewer] + {who} reconnected"));
     } else {
         log(crate::tr!("[espectador] + {who} conectado", "[viewer] + {who} connected"));
@@ -2094,13 +2045,10 @@ async fn handle_viewer(
     }
     if ctl.is_none() {
         log(crate::tr!(
-            "[espectador] {who} usa uma versão antiga do GameStream (sem chat, lista da sala e jogar junto). Peça para ele abrir o app de novo para atualizar.",
-            "[viewer] {who} uses an old GameStream version (no chat, room list or play together). Ask them to reopen the app to update.",
+            "[espectador] {who} usa uma versão antiga do GameStream (sem chat e lista da sala). Peça para ele abrir o app de novo para atualizar.",
+            "[viewer] {who} uses an old GameStream version (no chat or room list). Ask them to reopen the app to update.",
         ));
     }
-
-    // Entrada do espectador no PC do transmissor (só com permissão). Ao sair, solta tudo.
-    let injector = Arc::new(Mutex::new(remote::Injector::default()));
 
     let video = {
         let (conn, low) = (conn.clone(), low.clone());
@@ -2163,7 +2111,7 @@ async fn handle_viewer(
                 unreachable!()
             };
             let mut s = conn.open_uni().await?;
-            let mut hdr = vec![if opus { net::STREAM_AUDIO_OPUS } else { net::STREAM_AUDIO }];
+            let mut hdr = vec![net::STREAM_AUDIO_OPUS];
             hdr.extend_from_slice(&rate.to_le_bytes());
             hdr.extend_from_slice(&ch.to_le_bytes());
             s.write_all(&hdr).await?;
@@ -2199,10 +2147,9 @@ async fn handle_viewer(
         }
     };
 
-    // Mensagens do espectador (chat, reações, pedido de controle, teclas) e para ele (chat de todos,
-    // mudanças de permissão).
+    // Mensagens do espectador (chat, reações, apontar, desenhar) e para ele (chat de todos, lista da sala).
     let control_task = {
-        let (chat_tx, name, wants, granted, injector) = (chat_tx.clone(), name.clone(), wants.clone(), granted.clone(), injector.clone());
+        let (chat_tx, name) = (chat_tx.clone(), name.clone());
         let (low, low_req) = (low.clone(), low_req.clone());
         let member_id = member_id.clone();
         async move {
@@ -2229,9 +2176,6 @@ async fn handle_viewer(
                 control::send(&mut send, &serde_json::json!({ "t": "privacy", "on": true })).await?;
             }
             control::send(&mut send, &image().to_json()).await?;
-            if granted_bits != 0 {
-                control::send(&mut send, &serde_json::json!({ "t": "control", "pad": granted_bits & CTL_PAD != 0, "kbm": granted_bits & CTL_KBM != 0 })).await?;
-            }
             let mut chat_rx = chat_tx.subscribe();
             let mut open = true;
             // Avisa o espectador quando ele passa a receber a versão leve (e quando volta).
@@ -2246,7 +2190,6 @@ async fn handle_viewer(
                     l = lines.next_line(), if open => {
                         let Some(l) = l? else { open = false; continue };
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) else { continue };
-                        let g = granted.load(Ordering::Relaxed);
                         match v["t"].as_str().unwrap_or("") {
                             t @ ("chat" | "react") => {
                                 while recent.front().is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
@@ -2296,34 +2239,6 @@ async fn handle_viewer(
                                     });
                                 }
                             }
-                            "control_req" => {
-                                let bits = (if v["pad"].as_bool() == Some(true) { CTL_PAD } else { 0 })
-                                    | (if v["kbm"].as_bool() == Some(true) { CTL_KBM } else { 0 });
-                                wants.store(bits, Ordering::Relaxed);
-                                if bits == 0 {
-                                    if g != 0 {
-                                        set_control(&addr.to_string(), 0);
-                                    }
-                                    log(crate::tr!("[controle] {} parou de pedir controle", "[control] {} withdrew the control request", name));
-                                } else {
-                                    // Só mantém o que continua sendo pedido.
-                                    if g & !bits != 0 {
-                                        set_control(&addr.to_string(), g & bits);
-                                    }
-                                    log(crate::tr!("[controle] {} pediu para jogar ({})", "[control] {} asked to play ({})", name, control::ctl_desc(bits)));
-                                    crate::sounds::play(crate::sounds::Sound::Request);
-                                }
-                            }
-                            "key" if g & CTL_KBM != 0 => {
-                                let (sc, ext, down) = (v["sc"].as_u64().unwrap_or(0) as u16, v["ext"].as_bool() == Some(true), v["down"].as_bool() == Some(true));
-                                injector.lock().unwrap().key(sc, ext, down);
-                            }
-                            "mbtn" if g & CTL_KBM != 0 => {
-                                injector.lock().unwrap().button(v["b"].as_u64().unwrap_or(9) as u8, v["down"].as_bool() == Some(true));
-                            }
-                            "wheel" if g & CTL_KBM != 0 => {
-                                injector.lock().unwrap().wheel(v["d"].as_i64().unwrap_or(0) as i32, v["h"].as_bool() == Some(true));
-                            }
                             _ => {}
                         }
                     }
@@ -2344,42 +2259,6 @@ async fn handle_viewer(
                             control::send(&mut send, &serde_json::json!({ "t": "quality", "low": l })).await?;
                         }
                     }
-                    n = perm_rx.recv() => {
-                        let g = granted.load(Ordering::Relaxed);
-                        {
-                            let mut inj = injector.lock().unwrap();
-                            if g & CTL_KBM == 0 { inj.release_kbm(); }
-                            if g & CTL_PAD == 0 { inj.release_pad(); }
-                        }
-                        control::send(&mut send, &serde_json::json!({ "t": "control", "pad": g & CTL_PAD != 0, "kbm": g & CTL_KBM != 0 })).await?;
-                        if let Some(Some(text)) = n {
-                            control::send(&mut send, &serde_json::json!({ "t": "notice", "text": text })).await?;
-                        }
-                    }
-                }
-            }
-            #[allow(unreachable_code)]
-            anyhow::Ok(())
-        }
-    };
-
-    // Controle (gamepad) e movimento do mouse: datagramas (o mais recente vale).
-    let datagrams = {
-        let (conn, granted, injector, name, perm_tx) = (conn.clone(), granted.clone(), injector.clone(), name.clone(), perm_tx.clone());
-        async move {
-            loop {
-                let d = conn.read_datagram().await?;
-                let g = granted.load(Ordering::Relaxed);
-                if let (true, Some(p)) = (g & CTL_PAD != 0, control::Pad::decode(&d)) {
-                    let r = injector.lock().unwrap().pad(&p);
-                    if let Err(e) = r {
-                        // Sem o driver do controle virtual: revoga só o controle e avisa os dois lados.
-                        log(crate::tr!("[controle] controle de {} indisponível: {e:#}", "[control] controller for {} unavailable: {e:#}", name));
-                        granted.fetch_and(!CTL_PAD, Ordering::Relaxed);
-                        let _ = perm_tx.send(Some(crate::i18n::t("o transmissor não tem o driver de controle virtual (ViGEmBus) instalado; use teclado e mouse ou peça para ele instalar").into()));
-                    }
-                } else if let (true, Some((dx, dy))) = (g & CTL_KBM != 0, control::decode_mouse(&d)) {
-                    injector.lock().unwrap().mouse_move(dx, dy);
                 }
             }
             #[allow(unreachable_code)]
@@ -2453,14 +2332,13 @@ async fn handle_viewer(
         r = audio => r,
         r = stats => r,
         r = control_task => r,
-        r = datagrams => r,
         r = cams_in => r,
         r = cams_out => r,
         e = conn.closed() => Err(e.into()),
     };
     viewers.lock().unwrap().remove(&addr);
     CONNS.lock().unwrap().remove(&addr.to_string());
-    REMOTE.lock().unwrap().remove(&addr.to_string());
+    SLOTS.lock().unwrap().remove(&addr.to_string());
     if CAMHUB.lock().unwrap().contains_key(&member_id) {
         cam_end(&member_id);
     }
@@ -2469,11 +2347,6 @@ async fn handle_viewer(
         h.avatars.remove(&member_id);
     });
     publish_roster();
-    {
-        let mut inj = injector.lock().unwrap();
-        inj.release_kbm();
-        inj.release_pad();
-    }
     match res {
         Err(e) => log(crate::tr!("[espectador] - {who} desconectado ({e})", "[viewer] - {who} disconnected ({e})")),
         Ok(()) => log(crate::tr!("[espectador] - {who} desconectado", "[viewer] - {who} disconnected")),

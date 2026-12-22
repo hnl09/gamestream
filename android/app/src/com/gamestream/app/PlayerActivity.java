@@ -879,7 +879,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             ImageView iv = new ImageView(this);
             Bitmap b = avatars.get(id);
             iv.setImageBitmap(b != null ? circle(b, size) : initials(name, size));
-            String label = name + (m.optBoolean("host") ? " · transmitindo" : "") + (m.optInt("ctl") > 0 ? " · jogando" : "");
+            String label = name + (m.optBoolean("host") ? " · transmitindo" : "");
             iv.setOnClickListener(v -> Toast.makeText(this, label, Toast.LENGTH_SHORT).show());
             if (m.optBoolean("host")) {
                 GradientDrawable ring = new GradientDrawable();

@@ -234,6 +234,9 @@ local function render(show)
     items[#items + 1] = { id = "zin", w = 34, label = "+" }
     items[#items + 1] = { id = "zreset", w = 44, label = "1:1" }
     items[#items + 1] = { id = "fs", w = 96, label = mp.get_property_native("fullscreen") and L("Sair", "Exit") or L("Tela cheia", "Fullscreen") }
+    if mode == "viewer" then
+        items[#items + 1] = { id = "clip", w = 64, label = L("Clipe", "Clip") }
+    end
     if stats ~= "" then
         items[#items + 1] = { id = "info", w = 34, label = "i" }
     end
@@ -355,6 +358,7 @@ local function on_click(e)
         elseif b.id == "zout" then zoom_step(-1)
         elseif b.id == "zreset" then reset_zoom()
         elseif b.id == "fs" then mp.commandv("cycle", "fullscreen")
+        elseif b.id == "clip" then mp.commandv("script-message", "gs-out-clip", "1")
         elseif b.id == "info" then pinned = not pinned
         end
         refresh()
@@ -516,7 +520,7 @@ mp.register_script_message("gs-members", function(json)
         if i > MAX_SHOWN then break end
         local size = tonumber(m.size) or 40
         local e = {
-            id = m.id, name = m.name or "?", host = m.host == true, ctl = tonumber(m.ctl) or 0,
+            id = m.id, name = m.name or "?", host = m.host == true,
             size = size, x = 16, y = y, color = name_color(m.name or "?"),
             initial = (m.name or "?"):match("[%z\1-\127\194-\244][\128-\191]*") or "?",
         }
@@ -540,7 +544,7 @@ local function render_social()
     local now = mp.get_time()
     local ass = {}
 
-    -- Status (reconectando, controle remoto) no topo, centralizado.
+    -- Status (reconectando) no topo, centralizado.
     if status_text ~= "" then
         ass[#ass + 1] = string.format("{\\an8\\pos(%d,%d)\\fs18\\fnSegoe UI\\b1\\bord3\\shad0\\1c%s\\3c%s}%s",
             d.w / 2, 18, C_TXT, C_BG, status_text)
@@ -554,14 +558,13 @@ local function render_social()
             ass[#ass + 1] = string.format("{\\an5\\pos(%d,%d)\\fs%d\\fnSegoe UI\\b1\\bord0\\shad0\\1c%s}%s",
                 cx, cy, math.floor(m.size * 0.45), C_TXT, esc(m.initial))
         end
-        if m.host or m.ctl > 0 then
-            -- Anel: vermelho = transmitindo, verde = jogando (controle remoto).
-            ass[#ass + 1] = ring(cx, cy, r + 2, m.host and col(232, 64, 72) or col(70, 200, 120))
+        if m.host then
+            -- Anel vermelho = transmitindo.
+            ass[#ass + 1] = ring(cx, cy, r + 2, col(232, 64, 72))
         end
         if mouse.hover and (mouse.x - cx) ^ 2 + (mouse.y - cy) ^ 2 <= (r + 2) ^ 2 then
             local label = esc(m.name)
             if m.host then label = label .. L("  ·  transmitindo", "  ·  streaming") end
-            if m.ctl > 0 then label = label .. L("  ·  🎮 jogando", "  ·  🎮 playing") end
             ass[#ass + 1] = string.format("{\\an4\\pos(%d,%d)\\fs17\\fnSegoe UI\\b1\\bord4\\shad0\\1c%s\\3c%s}%s",
                 m.x + m.size + 12, cy, C_TXT, C_BG, label)
         end

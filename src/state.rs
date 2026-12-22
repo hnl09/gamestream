@@ -11,8 +11,6 @@ pub struct Member {
     pub id: String,
     pub name: String,
     pub host: bool,
-    /// Controle remoto liberado (bits CTL_PAD | CTL_KBM): mostra quem está jogando.
-    pub ctl: u8,
     /// Está com a câmera ligada.
     pub cam: bool,
 }
@@ -111,10 +109,7 @@ pub struct ViewerRow {
     pub loss: f64,
     /// Mbps enviados a este espectador.
     pub mbps: f64,
-    /// Controle remoto pedido pelo espectador e liberado pelo transmissor (bits CTL_PAD/CTL_KBM).
-    pub wants: u8,
-    pub granted: u8,
-    /// Versão do GameStream do espectador (vazio = versão antiga, sem chat/controle).
+    /// Versão do GameStream do espectador (vazio = versão antiga, sem chat).
     pub version: String,
     /// Recebendo a versão leve (720p) por causa da conexão.
     pub low: bool,
@@ -145,14 +140,7 @@ pub struct ViewStatus {
     pub chat: Vec<crate::control::ChatMsg>,
     /// A conexão caiu e o app está tentando voltar sozinho (texto com a tentativa atual).
     pub reconnecting: Option<String>,
-    /// Controle remoto: pedido feito por este espectador e o que o transmissor liberou (bits).
-    pub ctl_asked: u8,
-    pub ctl_granted: u8,
-    /// Modo de controle por teclado e mouse ligado (F8).
-    pub kbm_active: bool,
-    /// Controle (gamepad) detectado neste PC.
-    pub pad_found: bool,
-    /// O transmissor tem uma versão com chat e controle remoto.
+    /// O transmissor tem uma versão com chat.
     pub has_control: bool,
     /// Quem está na transmissão (o transmissor primeiro) e os avatares por id.
     pub roster: Vec<Member>,

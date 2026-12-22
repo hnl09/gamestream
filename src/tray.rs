@@ -42,7 +42,8 @@ static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 /// O usuário pediu para sair pelo menu da bandeja: a interface encerra tudo e fecha.
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 /// Atalhos registrados (só enquanto transmite).
-static HOTKEYS: AtomicBool = AtomicBool::new(false);
+static HOTKEY_PRIVACY: AtomicBool = AtomicBool::new(false);
+static HOTKEY_REPLAY: AtomicBool = AtomicBool::new(false);
 
 /// Cria o ícone da bandeja (uma vez). `ctx` acorda a interface quando algo acontece.
 pub fn start(ctx: eframe::egui::Context) {
@@ -361,25 +362,39 @@ fn add_icon(hwnd: HWND) {
     }
 }
 
-/// Registra os atalhos só enquanto transmite (não "rouba" Ctrl+F9/F10 dos outros programas à toa).
+/// Registra os atalhos só enquanto servem para algo (não "rouba" Ctrl+F9/F10 dos outros programas à
+/// toa): Ctrl+F9 transmitindo; Ctrl+F10 transmitindo (replay) ou assistindo (clipe).
 fn sync_hotkeys(hwnd: HWND) {
-    let want = crate::state::host(|h| h.invite.is_some());
-    if want == HOTKEYS.load(Ordering::Relaxed) {
+    let hosting = crate::state::host(|h| h.invite.is_some());
+    set_hotkey(hwnd, HK_PRIVACY, VK_F9.0 as u32, &HOTKEY_PRIVACY, hosting, || {
+        crate::i18n::t("[atalho] Ctrl+F9 já é usado por outro programa; use o botão do modo privacidade.")
+    });
+    set_hotkey(hwnd, HK_REPLAY, VK_F10.0 as u32, &HOTKEY_REPLAY, hosting || crate::clip::active(), || {
+        crate::i18n::t("[atalho] Ctrl+F10 já é usado por outro programa; use o botão de salvar replay.")
+    });
+}
+
+fn set_hotkey(hwnd: HWND, id: i32, vk: u32, on: &AtomicBool, want: bool, taken: impl Fn() -> &'static str) {
+    if want == on.swap(want, Ordering::Relaxed) {
         return;
     }
-    HOTKEYS.store(want, Ordering::Relaxed);
     unsafe {
-        if want {
-            if RegisterHotKey(hwnd, HK_PRIVACY, MOD_CONTROL | MOD_NOREPEAT, VK_F9.0 as u32).is_err() {
-                crate::state::log(crate::i18n::t("[atalho] Ctrl+F9 já é usado por outro programa; use o botão do modo privacidade."));
-            }
-            if RegisterHotKey(hwnd, HK_REPLAY, MOD_CONTROL | MOD_NOREPEAT, VK_F10.0 as u32).is_err() {
-                crate::state::log(crate::i18n::t("[atalho] Ctrl+F10 já é usado por outro programa; use o botão de salvar replay."));
-            }
-        } else {
-            let _ = UnregisterHotKey(hwnd, HK_PRIVACY);
-            let _ = UnregisterHotKey(hwnd, HK_REPLAY);
+        if !want {
+            let _ = UnregisterHotKey(hwnd, id);
+        } else if RegisterHotKey(hwnd, id, MOD_CONTROL | MOD_NOREPEAT, vk).is_err() {
+            crate::state::log(taken());
         }
+    }
+}
+
+/// Ctrl+F10: replay da sua transmissão e/ou clipe da que você está assistindo.
+fn replay_pressed() {
+    let clip = crate::clip::active();
+    if crate::state::host(|h| h.invite.is_some()) || !clip {
+        crate::host::save_replay();
+    }
+    if clip {
+        crate::clip::save();
     }
 }
 
@@ -439,7 +454,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_HOTKEY => {
             match wp.0 as i32 {
                 HK_PRIVACY => crate::host::toggle_privacy(),
-                HK_REPLAY => crate::host::save_replay(),
+                HK_REPLAY => replay_pressed(),
                 _ => {}
             }
             if let Some(ctx) = CTX.get() {

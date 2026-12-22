@@ -24,6 +24,8 @@ pub struct Meta {
     pub source_kind: String,
     /// Título da transmissão (se a pessoa escreveu um).
     pub title: Option<String>,
+    /// Clipe da transmissão de outra pessoa: o nome dela.
+    pub from: Option<String>,
     /// Duração em segundos (descoberta ao gerar a miniatura).
     pub secs: Option<u64>,
 }
@@ -32,7 +34,7 @@ impl Meta {
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "game": self.game, "source": self.source, "source_kind": self.source_kind,
-            "title": self.title, "secs": self.secs,
+            "title": self.title, "from": self.from, "secs": self.secs,
         })
     }
 
@@ -43,6 +45,7 @@ impl Meta {
             source: s("source").unwrap_or_default(),
             source_kind: s("source_kind").unwrap_or_default(),
             title: s("title"),
+            from: s("from"),
             secs: v["secs"].as_u64(),
         }
     }
@@ -100,8 +103,21 @@ pub fn remember(path: &Path) {
         }
         None => (String::new(), ""),
     };
-    let m = Meta { game, source, source_kind: source_kind.into(), title, secs: None };
+    let m = Meta { game, source, source_kind: source_kind.into(), title, from: None, secs: None };
     with_db(|db| db.insert(key(path), m));
+    save_db();
+}
+
+/// Anota um clipe da transmissão de `host` (o jogo ou o título que ele estava mostrando aos amigos).
+pub fn remember_clip(path: &Path, host: &str, act: Option<crate::activity::Activity>) {
+    let (mut game, mut title) = (None, None);
+    match act {
+        Some(a) if a.kind == "game" => game = Some(a.text),
+        Some(a) => title = Some(a.text),
+        None => {}
+    }
+    let from = if host.is_empty() { crate::tr!("um amigo", "a friend") } else { host.to_string() };
+    with_db(|db| db.insert(key(path), Meta { game, title, from: Some(from), ..Default::default() }));
     save_db();
 }
 
@@ -169,6 +185,11 @@ pub fn fill_thumbs(videos: Vec<PathBuf>, done: impl Fn() + Send + 'static) {
         .spawn(move || {
             if let Some(ffmpeg) = crate::updater::ffmpeg_present() {
                 for p in missing {
+                    // Acabou de ser escrito (ou ainda está sendo): fica para a próxima.
+                    let age = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                    if age.is_some_and(|a| a.as_secs() < 4) {
+                        continue;
+                    }
                     // Gravação em andamento: o arquivo ainda está crescendo; fica para depois.
                     if crate::record::recording() && crate::state::host(|h| h.recording.as_ref().is_some_and(|(_, n)| p.file_name().is_some_and(|f| f.to_string_lossy() == *n))) {
                         continue;
@@ -208,7 +229,7 @@ mod tests {
 
     #[test]
     fn meta_ida_e_volta() {
-        let m = Meta { game: Some("Dota 2".into()), source: "Monitor 1 — 1920x1080".into(), source_kind: "monitor".into(), title: None, secs: Some(42) };
+        let m = Meta { game: Some("Dota 2".into()), source: "Monitor 1 — 1920x1080".into(), source_kind: "monitor".into(), title: None, from: Some("Ana".into()), secs: Some(42) };
         assert_eq!(Meta::from_json(&m.to_json()), m);
     }
 }

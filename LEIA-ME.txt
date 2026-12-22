@@ -50,10 +50,8 @@ TRANSMITIR
      "Sala de espera" e só recebe a transmissão depois de aprovado. Quem você
      já aprovou entra direto nas próximas transmissões. Durante a
      transmissão, "Remover" desconecta, bloqueia e esquece a aprovação.
-  7. Cada espectador aparece com nome, foto, ping, perda e taxa. Quando
-     alguém pede para jogar, clique em "Permitir" (ou ignore). "Revogar
-     controle" encerra na hora; teclas pressionadas são soltas.
-  Opcional: "Testar conexão" (em Qualidade) mede o upload e sugere o bitrate.
+  7. Cada espectador aparece com nome, foto, ping, perda e taxa.
+  Opcional: "Testar conexão" (em Qualidade > Avançado) mede o upload e sugere o bitrate.
   Durante a transmissão, "Trocar fonte" muda o monitor ou a janela sem
   desconectar os espectadores. Se um jogo mudar o modo de tela (tela cheia
   exclusiva, resolução), a captura é reiniciada automaticamente; se ela
@@ -63,8 +61,9 @@ TRANSMITIR
   Se o jogo transmitido fechar, a transmissão continua e volta sozinha
   quando ele abrir de novo.
   A janela do GameStream ficou branca, preta ou parada? Ela é desenhada com
-  DirectX e se recupera sozinha; se continuar, ligue em Ajustes o "Modo de
-  compatibilidade da janela (OpenGL)" e abra o GameStream de novo.
+  DirectX e se recupera sozinha; se continuar, ligue em Ajustes >
+  Avançado o "Modo de compatibilidade da janela (OpenGL)" e abra o
+  GameStream de novo.
 
 ------------------------------------------------------------
 ASSISTIR PELO CELULAR (ANDROID)
@@ -95,16 +94,14 @@ ASSISTIR
        - Botão direito: aponta um lugar do vídeo para todos (some em ~1 s).
          Mensagens e reações aparecem para todos, em cima do vídeo.
        - Canto superior esquerdo: avatares de quem está na sala (passe o
-         mouse para ver o nome). Anel vermelho = transmissor; verde = jogando.
+         mouse para ver o nome). Anel vermelho = transmissor.
   4. Seu perfil (nome e foto): clique no seu nome no topo do aplicativo.
      Nome com até 24 caracteres (emojis permitidos); foto PNG, JPG, WebP ou
      GIF de até 8 MB. A foto fica no seu PC e vai direto para a sala.
-  5. Jogar junto (opcional): no card "Jogar junto", marque controle e/ou
-     teclado e mouse e clique em "Pedir para jogar". O transmissor precisa
-     clicar em "Permitir". Teclado e mouse: clique na janela do vídeo e
-     aperte F8 para começar e F8 de novo para soltar. Controle: requer o
-     driver ViGEmBus instalado no PC do transmissor
-     (github.com/nefarius/ViGEmBus/releases).
+  5. Clipe: Ctrl+F10 (ou o botão "Clipe" no painel do vídeo) salva em MP4 os
+     últimos 30 segundos do que você está assistindo, com som. O vídeo vai
+     para Gravações. Na primeira vez, baixa o FFmpeg (~90 MB) se precisar.
+     Para desligar: Assistir > Ajustes > "Guardar os últimos 30 segundos".
   6. Câmera (opcional): no card "📷 Câmera", escolha a câmera e clique em
      "Ligar minha câmera". As câmeras de todos aparecem em janelinhas no
      canto da tela. Arraste para mover (elas se encaixam sem ficar uma por
@@ -152,8 +149,7 @@ ATUALIZAÇÕES
   nova é instalada só quando não há transmissão nem conexão ativa e você
   está há 2 minutos sem mexer; até lá, o botão "Atualizar" fica no topo.
   Ao conectar, se você ou o seu amigo estiver numa versão antiga, o app
-  avisa (o vídeo funciona, mas o chat e o jogar junto precisam dos dois
-  atualizados). Também é possível atualizar pelo terminal:
+  avisa (o vídeo funciona, mas o chat precisa dos dois atualizados). Também é possível atualizar pelo terminal:
       gamestream update
 
 ------------------------------------------------------------
@@ -237,7 +233,7 @@ ARQUIVOS
   - gamestream.exe: o pacote traz só ele.
 - mpv.exe (player de vídeo): baixado automaticamente na primeira vez que você assiste.
   - ffmpeg.exe: obtido automaticamente na primeira transmissão (necessário
-    apenas para transmitir).
+    para transmitir e para salvar clipes).
   - Placas de vídeo AMD, NVIDIA e Intel são suportadas; o encoder é
     selecionado automaticamente.
 

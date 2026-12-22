@@ -112,6 +112,8 @@ pub enum OverlayEv {
     Ping(f32, f32),
     /// Desenho rápido (traço com pontos no vídeo, 0..1).
     Draw(Vec<(f32, f32)>),
+    /// Salvar os últimos 30 s (botão "Clipe" do painel).
+    Clip,
 }
 
 /// O que a interface (ou o terminal) manda para o transmissor.
@@ -119,11 +121,12 @@ pub enum OverlayEv {
 enum Outgoing {
     Chat(String),
     React(String),
-    ControlReq { pad: bool, kbm: bool },
     Camera(Option<String>),
     Draw(Vec<(f32, f32)>),
     /// Aplicar o ajuste de imagem no player (local, não vai para o transmissor).
     ApplyImage,
+    /// Aviso curto na janela do vídeo (local).
+    Toast(String),
 }
 
 /// Ajuste de imagem que você escolheu (None = usar o do transmissor). Vale para as próximas sessões.
@@ -176,9 +179,9 @@ pub fn send_react(r: &str) {
     }
 }
 
-/// Pede (ou desiste de) jogar no PC do transmissor.
-pub fn request_control(pad: bool, kbm: bool) {
-    out(Outgoing::ControlReq { pad, kbm });
+/// Mostra um aviso curto na janela do vídeo (se houver uma aberta).
+pub fn toast(text: &str) {
+    out(Outgoing::Toast(text.to_string()));
 }
 
 /// Comando IPC que mostra uma mensagem/reação na janela do vídeo.
@@ -251,7 +254,7 @@ pub fn members_osd_cmd(list: &[state::Member], avatars: &std::collections::HashM
         .take(16)
         .map(|m| {
             let file = avatars.get(&m.id).and_then(|a| avatar_bgra_file(a)).map(|p| p.display().to_string());
-            serde_json::json!({ "id": m.id, "name": m.name, "host": m.host, "ctl": m.ctl, "file": file, "size": OSD_AVATAR })
+            serde_json::json!({ "id": m.id, "name": m.name, "host": m.host, "file": file, "size": OSD_AVATAR })
         })
         .collect();
     serde_json::json!({ "command": ["script-message", "gs-members", serde_json::Value::Array(arr).to_string()] }).to_string()
@@ -271,6 +274,7 @@ fn overlay_event(v: &serde_json::Value) -> Option<OverlayEv> {
     match args.first()?.as_str()? {
         "gs-out-chat" => Some(OverlayEv::Chat(text)),
         "gs-out-react" => Some(OverlayEv::React(text)),
+        "gs-out-clip" => Some(OverlayEv::Clip),
         "gs-out-draw" => {
             let pts: Vec<(f32, f32)> = text
                 .split(';')
@@ -326,12 +330,13 @@ pub async fn overlay_bridge(
 
 pub async fn run(o: ViewOpts, stop: impl Future<Output = ()>) -> Result<()> {
     state::view(|v| *v = state::ViewStatus::default());
+    crate::clip::start();
     let r = tokio::select! {
         r = run_inner(o) => r,
         _ = stop => Ok(()),
     };
+    crate::clip::stop();
     *OUT.lock().unwrap() = None;
-    crate::remote::stop_kbm_capture();
     cleanup_osd_avatars();
     state::view(|v| {
         v.roster.clear();
@@ -340,8 +345,6 @@ pub async fn run(o: ViewOpts, stop: impl Future<Output = ()>) -> Result<()> {
     });
     state::view(|v| {
         v.reconnecting = None;
-        v.ctl_granted = 0;
-        v.kbm_active = false;
         v.privacy = false;
         v.low = false;
     });
@@ -422,7 +425,6 @@ struct Joined {
 struct Player {
     child: tokio::process::Child,
     stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
-    pid: u32,
     osd_tx: tokio::sync::mpsc::UnboundedSender<String>,
     ev_rx: tokio::sync::mpsc::UnboundedReceiver<OverlayEv>,
     ipc: tokio::task::JoinHandle<()>,
@@ -541,10 +543,7 @@ async fn run_inner(o: ViewOpts) -> Result<()> {
                 state::view(|v| {
                     v.phase = ViewPhase::Connecting;
                     v.reconnecting = Some(text.clone());
-                    v.ctl_granted = 0;
-                    v.kbm_active = false;
                 });
-                crate::remote::stop_kbm_capture();
                 if let Some(p) = &player {
                     let _ = p.osd_tx.send(osd_status_cmd(&text));
                 }
@@ -559,8 +558,6 @@ async fn run_inner(o: ViewOpts) -> Result<()> {
                 state::view(|v| {
                     v.phase = ViewPhase::Connecting;
                     v.reconnecting = Some(text.clone());
-                    v.ctl_granted = 0;
-                    v.kbm_active = false;
                 });
                 if let Some(p) = &player {
                     let _ = p.osd_tx.send(osd_status_cmd(&text));
@@ -712,7 +709,7 @@ async fn connect(
     let mut auth = conn.open_uni().await?;
     auth.write_all(o.password.clone().unwrap_or_default().as_bytes()).await?;
     auth.finish()?;
-    // Canal de controle: nome (e token de reconexão), chat e controle remoto.
+    // Canal de controle: nome (e token de reconexão), chat, reações, apontar e desenhar.
     let ctl = match conn.open_bi().await {
         Ok((mut send, recv)) => {
             let hello = serde_json::json!({
@@ -764,27 +761,10 @@ fn start_player(o: &ViewOpts, via: &str) -> Result<Player> {
         .spawn()
         .with_context(|| crate::tr!("player não encontrado ({}). O mpv.exe deve estar na mesma pasta do gamestream.exe", "player not found ({}). mpv.exe must be in the same folder as gamestream.exe", mpv.display()))?;
     let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().context("stdin do player")?));
-    let pid = child.id().unwrap_or(0);
     let (osd_tx, osd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let ipc = tokio::spawn(async move { mpv_control(&pipe, osd_rx, ev_tx).await });
-    Ok(Player { child, stdin, pid, osd_tx, ev_rx, ipc })
-}
-
-/// Texto de status do controle remoto exibido na janela do vídeo.
-fn control_status(granted: u8, capturing: bool) -> String {
-    let mut parts = Vec::new();
-    if granted & crate::control::CTL_KBM != 0 {
-        parts.push(if capturing {
-            crate::i18n::t("🎮 Teclado e mouse controlando o jogo do transmissor  ·  F8 para soltar").to_string()
-        } else {
-            crate::i18n::t("Teclado e mouse liberados: pressione F8 para jogar").to_string()
-        });
-    }
-    if granted & crate::control::CTL_PAD != 0 {
-        parts.push(crate::i18n::t("🎮 Seu controle está ligado ao jogo do transmissor").to_string());
-    }
-    parts.join("\\N")
+    Ok(Player { child, stdin, osd_tx, ev_rx, ipc })
 }
 
 async fn session(
@@ -812,7 +792,6 @@ async fn session(
     let p = player.as_mut().unwrap();
     let _ = p.osd_tx.send(osd_status_cmd(""));
     let end = run_session(&conn, first, ctl, room_code, p, out_rx, token, o).await;
-    crate::remote::stop_kbm_capture();
     conn.close(0u32.into(), b"desconectado");
     let _ = tokio::time::timeout(Duration::from_secs(1), ep.wait_idle()).await;
     end
@@ -849,6 +828,7 @@ async fn run_session(
     let mut have_video = false;
     let connected_at = std::time::Instant::now();
     state::view(|s| s.host_version = None);
+    crate::clip::connected(room_code.clone());
 
     // Canal de controle: leitura numa tarefa (para não perder mensagens no select), escrita aqui.
     let (ctl_tx, mut ctl_rx) = tokio::sync::mpsc::unbounded_channel::<CtlEv>();
@@ -884,20 +864,10 @@ async fn run_session(
         own_cam.0 = Some(tokio::spawn(own_camera(conn.clone(), dev)));
     }
 
-    // Controle remoto.
-    let mut granted = 0u8;
-    let mut pad_task = AbortOnDrop(None);
-    let (kbm_tx, mut kbm_rx) = tokio::sync::mpsc::unbounded_channel::<crate::remote::InputEv>();
-    let mut last_status = String::new();
-    // Pedido de controle feito antes (ex.: antes de uma reconexão) é refeito automaticamente.
-    let asked = state::view(|v| v.ctl_asked);
     let mut pending_out: Vec<serde_json::Value> = Vec::new();
-    if asked != 0 {
-        pending_out.push(serde_json::json!({ "t": "control_req", "pad": asked & crate::control::CTL_PAD != 0, "kbm": asked & crate::control::CTL_KBM != 0 }));
-    }
 
     let result = loop {
-        // Mensagens para o transmissor (pedidos de controle, teclas...).
+        // Mensagens para o transmissor (chat, reações, apontar, desenhar).
         if !pending_out.is_empty() {
             if let Some(send) = ctl_send.as_mut() {
                 for m in pending_out.drain(..) {
@@ -909,13 +879,6 @@ async fn run_session(
                 pending_out.clear();
             }
         }
-        // Status do controle remoto na janela do vídeo.
-        let status = control_status(granted, crate::remote::kbm_capturing());
-        if status != last_status {
-            let _ = p.osd_tx.send(osd_status_cmd(&status));
-            last_status = status;
-        }
-
         let mut st = if let Some(s) = pending_first.take() {
             s
         } else {
@@ -1024,37 +987,6 @@ async fn run_session(
                                         state::view(|s| state::push_chat(&mut s.chat, m));
                                     }
                                 }
-                                "control" => {
-                                    let new = (if v["pad"].as_bool() == Some(true) { crate::control::CTL_PAD } else { 0 })
-                                        | (if v["kbm"].as_bool() == Some(true) { crate::control::CTL_KBM } else { 0 });
-                                    if new != granted {
-                                        if new != 0 && granted == 0 {
-                                            crate::sounds::play(crate::sounds::Sound::Request);
-                                        }
-                                        if new != 0 {
-                                            log(crate::tr!("[controle] o transmissor liberou: {}", "[control] the streamer allowed: {}", crate::control::ctl_desc(new)));
-                                        } else if granted != 0 {
-                                            log(crate::i18n::t("[controle] o transmissor encerrou o seu controle."));
-                                            // Revogado pelo transmissor: não pede de novo sozinho (nem ao reconectar).
-                                            state::view(|s| s.ctl_asked = 0);
-                                        }
-                                    }
-                                    if new & crate::control::CTL_KBM != 0 && granted & crate::control::CTL_KBM == 0 {
-                                        crate::remote::start_kbm_capture(kbm_tx.clone(), p.pid);
-                                    } else if new & crate::control::CTL_KBM == 0 {
-                                        crate::remote::stop_kbm_capture();
-                                    }
-                                    if new & crate::control::CTL_PAD != 0 && pad_task.0.is_none() {
-                                        pad_task.0 = Some(spawn_pad_sender(conn.clone()));
-                                    } else if new & crate::control::CTL_PAD == 0 {
-                                        if let Some(h) = pad_task.0.take() { h.abort(); }
-                                    }
-                                    granted = new;
-                                    state::view(|s| {
-                                        s.ctl_granted = new;
-                                        s.kbm_active = crate::remote::kbm_capturing();
-                                    });
-                                }
                                 "roster" => {
                                     let list: Vec<state::Member> = v["list"]
                                         .as_array()
@@ -1065,7 +997,6 @@ async fn run_session(
                                                     id: m["id"].as_str().unwrap_or("").chars().take(16).collect(),
                                                     name: crate::control::clean_name(m["name"].as_str().unwrap_or("")),
                                                     host: m["host"].as_bool() == Some(true),
-                                                    ctl: m["ctl"].as_u64().unwrap_or(0) as u8,
                                                     cam: m["cam"].as_bool() == Some(true),
                                                 })
                                                 .collect()
@@ -1123,6 +1054,10 @@ async fn run_session(
                                 }
                                 continue;
                             }
+                            Outgoing::Toast(text) => {
+                                let _ = p.osd_tx.send(serde_json::json!({ "command": ["show-text", text.replace('$', ""), 2500] }).to_string());
+                                continue;
+                            }
                             Outgoing::Draw(pts) => {
                                 let pts: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [x, y]).collect();
                                 serde_json::json!({ "t": "draw", "pts": pts })
@@ -1138,14 +1073,9 @@ async fn run_session(
                                 }
                                 continue;
                             }
-                            Outgoing::ControlReq { pad, kbm } => {
-                                let bits = (if pad { crate::control::CTL_PAD } else { 0 }) | (if kbm { crate::control::CTL_KBM } else { 0 });
-                                state::view(|s| s.ctl_asked = bits);
-                                serde_json::json!({ "t": "control_req", "pad": pad, "kbm": kbm })
-                            }
                         };
                         if ctl_send.is_none() {
-                            log(crate::i18n::t("O transmissor usa uma versão sem chat/controle remoto. Peça para ele atualizar o GameStream."));
+                            log(crate::i18n::t("O transmissor usa uma versão sem chat. Peça para ele atualizar o GameStream."));
                         }
                         pending_out.push(v);
                     }
@@ -1155,25 +1085,12 @@ async fn run_session(
                     match ev {
                         Some(OverlayEv::Chat(t)) => if let Some(t) = crate::control::clean_text(&t) { pending_out.push(serde_json::json!({ "t": "chat", "text": t })) },
                         Some(OverlayEv::React(r)) => if let Some(r) = crate::control::clean_react(&r) { pending_out.push(serde_json::json!({ "t": "react", "r": r })) },
+                        Some(OverlayEv::Clip) => crate::clip::save(),
                         Some(OverlayEv::Ping(x, y)) => pending_out.push(serde_json::json!({ "t": "ping", "x": x, "y": y })),
                         Some(OverlayEv::Draw(pts)) => {
                             let pts: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [x, y]).collect();
                             pending_out.push(serde_json::json!({ "t": "draw", "pts": pts }));
                         }
-                        None => {}
-                    }
-                    continue;
-                }
-                ev = kbm_rx.recv() => {
-                    use crate::remote::InputEv;
-                    match ev {
-                        Some(InputEv::Move { dx, dy }) => {
-                            let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&crate::control::encode_mouse(dx, dy)));
-                        }
-                        Some(InputEv::Key { sc, ext, down }) => pending_out.push(serde_json::json!({ "t": "key", "sc": sc, "ext": ext, "down": down })),
-                        Some(InputEv::Button { b, down }) => pending_out.push(serde_json::json!({ "t": "mbtn", "b": b, "down": down })),
-                        Some(InputEv::Wheel { delta, horizontal }) => pending_out.push(serde_json::json!({ "t": "wheel", "d": delta, "h": horizontal })),
-                        Some(InputEv::Capturing(on)) => state::view(|s| s.kbm_active = on),
                         None => {}
                     }
                     continue;
@@ -1188,7 +1105,7 @@ async fn run_session(
                         if rms > 0.0 { (20.0 * rms.log10()).max(-90.0) as f32 } else { -90.0 }
                     });
                     if connected_at.elapsed() > Duration::from_secs(5) && state::view(|s| s.host_version.is_none()) {
-                        log(crate::i18n::t("O transmissor usa uma versão antiga do GameStream: chat, lista da sala e jogar junto ficam indisponíveis. Peça para ele abrir o app de novo para atualizar."));
+                        log(crate::i18n::t("O transmissor usa uma versão antiga do GameStream: chat e lista da sala ficam indisponíveis. Peça para ele abrir o app de novo para atualizar."));
                         state::view(|s| s.host_version = Some(String::new()));
                     }
                     log_tick += 1;
@@ -1211,7 +1128,6 @@ async fn run_session(
                         v.stats.ping_ms = ping;
                         let s = state::Sample { ping: ping as f32, loss: v.stats.loss as f32, mbps: v.stats.mbps as f32, fps: v.stats.fps as f32 };
                         state::push_sample(&mut v.history, s);
-                        v.pad_found = crate::remote::read_pad().is_some();
                     });
                     (last_frames, last_bytes, last_t) = (f, b, std::time::Instant::now());
                     continue;
@@ -1235,6 +1151,7 @@ async fn run_session(
                     while net::read_msg(&mut st, &mut buf).await? {
                         frames.fetch_add(count_frames(&buf), Ordering::Relaxed);
                         bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                        crate::clip::video(&buf);
                         pipe_in.write_all(&buf).await?;
                     }
                     Err(anyhow!(crate::i18n::t("o vídeo parou de chegar")))
@@ -1323,6 +1240,7 @@ async fn run_session(
                                 asq.fetch_add(sq >> 8, Ordering::Relaxed);
                                 an.fetch_add((buf.len() / 2) as u64, Ordering::Relaxed);
                                 player.push(&buf);
+                                crate::clip::audio(bytes::Bytes::copy_from_slice(&buf), rate, ch);
                             }
                             anyhow::Ok(())
                         });
@@ -1351,6 +1269,8 @@ async fn run_session(
                                     asq.fetch_add((sq as u64) >> 8, Ordering::Relaxed);
                                     an.fetch_add(s.len() as u64, Ordering::Relaxed);
                                     player.push_f32(s);
+                                    let i16s: Vec<u8> = s.iter().flat_map(|x| ((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+                                    crate::clip::audio(i16s.into(), rate, ch);
                                 }
                             }
                             anyhow::Ok(())
@@ -1418,32 +1338,6 @@ async fn own_camera(conn: quinn::Connection, device: String) {
         Ok(()) => log(crate::i18n::t("[câmera] sua câmera foi desligada.")),
         Err(e) => log(crate::tr!("[câmera] {e:#}", "[camera] {e:#}")),
     }
-}
-
-/// Envia o estado do controle (XInput) ao transmissor: a cada mudança e, parado, a cada 100 ms.
-fn spawn_pad_sender(conn: quinn::Connection) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut iv = tokio::time::interval(Duration::from_millis(8));
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last: Option<crate::control::Pad> = None;
-        let mut last_sent = std::time::Instant::now();
-        loop {
-            iv.tick().await;
-            let p = crate::remote::read_pad();
-            let p = match (p, last) {
-                (Some(p), _) => p,
-                (None, Some(_)) => crate::control::Pad::default(), // controle desconectado: solta tudo
-                (None, None) => continue,
-            };
-            if Some(p) != last || last_sent.elapsed() >= Duration::from_millis(100) {
-                if conn.send_datagram(bytes::Bytes::copy_from_slice(&p.encode())).is_err() {
-                    return;
-                }
-                last = if p == crate::control::Pad::default() && crate::remote::read_pad().is_none() { None } else { Some(p) };
-                last_sent = std::time::Instant::now();
-            }
-        }
-    })
 }
 
 /// Conta frames num pedaço de HEVC: cada NAL de vídeo com first_slice_segment_in_pic_flag começa um frame.
