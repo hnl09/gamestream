@@ -3,6 +3,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
+use egui_phosphor::regular as icon;
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::{
@@ -336,8 +337,9 @@ fn setup_style(ctx: &egui::Context) {
     v.window_stroke = Stroke::new(1.0_f32, pal().border);
     v.extreme_bg_color = p.input;
     v.faint_bg_color = p.card;
-    v.selection.bg_fill = pal().accent;
-    v.selection.stroke = Stroke::new(1.0_f32, p.on_accent);
+    // Laranja (cor do tema) só no botão principal e no item ativo do menu: seleções são neutras.
+    v.selection.bg_fill = p.widget_hover;
+    v.selection.stroke = Stroke::new(1.0_f32, p.text);
     v.hyperlink_color = pal().accent;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     v.widgets.hovered.weak_bg_fill = p.widget_hover;
@@ -372,13 +374,14 @@ fn setup_style(ctx: &egui::Context) {
 
 /// Campo "Título da transmissão" (opcional): aparece no aviso para os amigos.
 fn title_field(ui: &mut egui::Ui, title: &mut String, id: &str) {
+    tall(ui);
     ui.horizontal(|ui| {
         ui.label(crate::tr!("\u{E324} Título:", "\u{E324} Title:"));
         let r = ui.add(
             egui::TextEdit::singleline(title)
                 .id_salt(id)
                 .char_limit(crate::activity::MAX_LEN)
-                .hint_text(crate::tr!("opcional, ex.: Ranked até o diamante", "optional, e.g. Ranked grind"))
+                .hint_text(faded(&crate::tr!("opcional, ex.: Ranked até o diamante", "optional, e.g. Ranked grind")))
                 .desired_width(f32::INFINITY),
         );
         if r.changed() {
@@ -391,36 +394,24 @@ fn title_field(ui: &mut egui::Ui, title: &mut String, id: &str) {
     });
 }
 
-/// Item do menu lateral: ícone grande e o nome embaixo (`badge` = bolinha com um número).
+/// Item do menu lateral: só o ícone; o nome aparece ao passar o mouse (`badge` = bolinha com um número).
 fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, badge: usize) -> egui::Response {
     let p = pal();
     let w = ui.available_width();
     // Id fixo pelo nome (ids automáticos se confundiam entre o menu de cima e o "Ajustes" embaixo).
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 60.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 48.0), egui::Sense::hover());
     let resp = ui.interact(rect, egui::Id::new(("nav-item", label)), egui::Sense::click());
     // Nome para leitores de tela (e automação), já que o botão é desenhado à mão.
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label));
-    let r = rect.shrink2(egui::vec2(8.0, 3.0));
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(r, p.radius * 0.8, p.accent.gamma_multiply(0.16));
-        painter.rect_filled(
-            egui::Rect::from_min_size(egui::pos2(rect.left(), r.top() + 12.0), egui::vec2(3.0, r.height() - 24.0)),
-            2.0,
-            p.accent,
-        );
-    } else if resp.hovered() {
-        painter.rect_filled(r, p.radius * 0.8, p.widget);
-    }
     let col = if selected { p.accent } else if resp.hovered() { p.text } else { p.muted };
-    painter.text(egui::pos2(rect.center().x, r.top() + 20.0), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(23.0), col);
-    painter.text(egui::pos2(rect.center().x, r.bottom() - 11.0), egui::Align2::CENTER_CENTER, label, semibold(11.5), col);
+    let c = rect.center();
+    ui.painter().text(c, egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(23.0), col);
     if badge > 0 {
-        let c = egui::pos2(rect.center().x + 15.0, r.top() + 9.0);
-        painter.circle_filled(c, 8.0, p.live);
-        painter.text(c, egui::Align2::CENTER_CENTER, badge.min(9).to_string(), semibold(10.0), Color32::WHITE);
+        let c = c + egui::vec2(12.0, -11.0);
+        ui.painter().circle_filled(c, 8.0, p.live);
+        ui.painter().text(c, egui::Align2::CENTER_CENTER, badge.min(9).to_string(), semibold(10.0), Color32::WHITE);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text_at_pointer(label)
 }
 
 /// Miniatura de um tema (para escolher em Ajustes).
@@ -448,32 +439,40 @@ fn theme_swatch(ui: &mut egui::Ui, th: crate::settings::Theme, selected: bool) -
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Abas dentro de uma tela (botões lado a lado). `items` = (rótulo, número no selo; 0 = sem selo).
+/// Abas dentro de uma tela (texto com um risco embaixo). `items` = (rótulo, número no selo; 0 = sem selo).
 fn sub_tabs(ui: &mut egui::Ui, cur: &mut u8, items: &[(String, usize)]) {
     let p = pal();
-    egui::Frame::none().fill(p.card).stroke(Stroke::new(1.0_f32, p.border)).rounding(p.radius).inner_margin(4.0).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.columns(items.len(), |cols| {
+    let line = ui.painter().add(egui::Shape::Noop);
+    let row = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 22.0;
             for (i, (label, badge)) in items.iter().enumerate() {
                 let sel = *cur as usize == i;
-                let (fill, col) = if sel { (p.accent, p.on_accent) } else { (Color32::TRANSPARENT, p.muted) };
-                let w = cols[i].available_width();
-                let r = cols[i].add_sized(
-                    [w, 32.0],
-                    egui::Button::new(RichText::new(label).font(semibold(13.0)).color(col)).fill(fill).stroke(Stroke::NONE).rounding(p.radius * 0.7).wrap_mode(egui::TextWrapMode::Truncate),
-                );
+                let size = ui.painter().layout_no_wrap(label.clone(), semibold(14.0), p.text).size();
+                let extra = if *badge > 0 { 22.0 } else { 0.0 };
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(size.x + extra, 34.0), egui::Sense::hover());
+                let r = ui.interact(rect, ui.id().with(("sub-tab", i)), egui::Sense::click());
+                r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, sel, label));
+                let col = if sel || r.hovered() { p.text } else { p.muted };
+                ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, label, semibold(14.0), col);
                 if *badge > 0 {
-                    let c = r.rect.right_top() + egui::vec2(-9.0, 9.0);
-                    cols[i].painter().circle_filled(c, 8.0, p.live);
-                    cols[i].painter().text(c, egui::Align2::CENTER_CENTER, badge.min(&99).to_string(), semibold(10.0), Color32::WHITE);
+                    let c = rect.right_center() - egui::vec2(8.0, 0.0);
+                    ui.painter().circle_filled(c, 8.0, p.live);
+                    ui.painter().text(c, egui::Align2::CENTER_CENTER, badge.min(&99).to_string(), semibold(10.0), Color32::WHITE);
+                }
+                if sel {
+                    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(2.0_f32, p.text));
                 }
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     *cur = i as u8;
                 }
             }
-        });
-    });
-    ui.add_space(10.0);
+        })
+        .response
+        .rect;
+    let end = egui::pos2(row.left() + ui.available_width(), row.bottom());
+    ui.painter().set(line, egui::Shape::line_segment([row.left_bottom(), end], Stroke::new(1.0_f32, p.border)));
+    ui.add_space(8.0);
 }
 
 /// Marca da última mensagem vista no chat (para contar as não lidas).
@@ -490,21 +489,124 @@ fn unread_chat(chat: &[crate::control::ChatMsg], me: &str, seen: &Option<(String
     chat[start..].iter().filter(|m| !m.react && m.id != me && m.ping.is_none() && m.draw.is_none()).count()
 }
 
+/// Seção da tela: um título e o conteúdo, sem caixa em volta (o espaço separa uma da outra).
 fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::none()
-        .fill(pal().card)
-        .stroke(Stroke::new(1.0_f32, pal().border))
-        .rounding(pal().radius)
-        .inner_margin(16.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if !title.is_empty() {
-                ui.label(RichText::new(title).font(semibold(16.0)));
-                ui.add_space(4.0);
-            }
-            add(ui);
-        });
-    ui.add_space(10.0);
+    card_help(ui, title, "", add);
+}
+
+/// Seção com uma explicação que só aparece ao passar o mouse no "i" do título.
+fn card_help(ui: &mut egui::Ui, title: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        ui.set_width(ui.available_width());
+        // Os títulos não levam ícone (os textos antigos traziam um na frente).
+        let title = title.trim_start_matches(|c: char| ('\u{E000}'..='\u{F8FF}').contains(&c) || c == ' ');
+        if !title.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).font(semibold(15.0)));
+                info(ui, help);
+            });
+            ui.add_space(2.0);
+        }
+        add(ui);
+    });
+    ui.add_space(18.0);
+}
+
+/// Texto de exemplo dentro de um campo vazio.
+fn faded(text: &str) -> RichText {
+    RichText::new(text).color(pal().muted)
+}
+
+/// Linhas mais altas: rótulos alinhados com os botões e campos ao lado (vale para o resto deste `ui`).
+fn tall(ui: &mut egui::Ui) {
+    ui.spacing_mut().interact_size.y = 30.0;
+}
+
+/// "i" discreto: a explicação aparece ao passar o mouse (vazio = não desenha nada).
+fn info(ui: &mut egui::Ui, text: &str) {
+    if !text.is_empty() {
+        ui.label(RichText::new(icon::INFO).size(15.0).color(pal().muted)).on_hover_text(text);
+    }
+}
+
+/// Botões sem fundo nem borda até passar o mouse (vale para o resto deste `ui`).
+fn quiet(ui: &mut egui::Ui) {
+    let w = &mut ui.visuals_mut().widgets;
+    w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    w.inactive.bg_stroke = Stroke::NONE;
+    w.hovered.bg_stroke = Stroke::NONE;
+    w.active.bg_stroke = Stroke::NONE;
+    w.open.bg_stroke = Stroke::NONE;
+}
+
+/// Botão só com ícone; o nome aparece ao passar o mouse. Use dentro de um `ui` com `quiet`.
+fn icon_button(ui: &mut egui::Ui, ic: &str, name: &str) -> egui::Response {
+    let r = ui.add(egui::Button::new(RichText::new(ic).size(19.0)).min_size(egui::vec2(36.0, 34.0)));
+    r.named(name)
+}
+
+/// Nome de um botão só com ícone: para leitores de tela e ao passar o mouse.
+trait Named {
+    fn named(self, name: &str) -> Self;
+}
+
+impl Named for egui::Response {
+    fn named(self, name: &str) -> Self {
+        self.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+        self.on_hover_text(name)
+    }
+}
+
+/// Linha clicável de opção: ícone, nome e, à direita, o que está escolhido. Devolve true no clique.
+fn row(ui: &mut egui::Ui, ic: &str, label: &str, value: &str, open: bool) -> bool {
+    let p = pal();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::hover());
+    let resp = ui.interact(rect, egui::Id::new(("option-row", label)), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, format!("{label}: {value}")));
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(rect, p.radius * 0.6, p.widget.gamma_multiply(0.45));
+    }
+    let y = rect.center().y;
+    let body = egui::FontId::proportional(15.0);
+    painter.text(egui::pos2(rect.left() + 8.0, y), egui::Align2::LEFT_CENTER, ic, egui::FontId::proportional(18.0), p.muted);
+    let name = painter.text(egui::pos2(rect.left() + 38.0, y), egui::Align2::LEFT_CENTER, label, body.clone(), p.text);
+    let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+    painter.text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, caret, egui::FontId::proportional(14.0), p.muted);
+    // O valor corta com "…" quando não cabe (nomes de janelas e dispositivos são longos).
+    let mut job = egui::text::LayoutJob::simple_singleline(value.to_string(), body, p.muted);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - 32.0 - name.right() - 24.0).max(40.0));
+    let g = painter.layout_job(job);
+    painter.galley(egui::pos2(rect.right() - 30.0 - g.size().x, y - g.size().y / 2.0), g, p.muted);
+    if !open {
+        painter.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, p.border));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Conteúdo de uma linha aberta, recuado até o nome da linha.
+fn row_body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::none().inner_margin(egui::Margin { left: 38.0, right: 8.0, top: 2.0, bottom: 14.0 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        tall(ui);
+        add(ui);
+    });
+    let x = ui.max_rect().x_range();
+    ui.painter().hline(x, ui.cursor().top(), Stroke::new(1.0_f32, pal().border));
+}
+
+/// Botão discreto para sair ou parar: só o texto em vermelho, com uma borda fina.
+fn leave_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.vertical_centered(|ui| {
+        ui.add(
+            egui::Button::new(RichText::new(text).font(semibold(14.0)).color(pal().live))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, pal().border))
+                .min_size(egui::vec2(190.0, 36.0)),
+        )
+    })
+    .inner
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
@@ -520,12 +622,6 @@ fn big_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     )
 }
 
-fn stat(ui: &mut egui::Ui, label: &str, value: String) {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(label).small().color(pal().muted));
-        ui.label(RichText::new(value).size(20.0).strong());
-    });
-}
 
 fn error_box(ui: &mut egui::Ui, msg: &str) {
     egui::Frame::none()
@@ -685,44 +781,56 @@ fn chat_box(
     input: &mut String,
 ) -> Option<String> {
     let mut out = None;
-    egui::Frame::none().fill(pal().input).rounding(pal().radius * 0.8).inner_margin(8.0).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
-            if chat.is_empty() {
-                hint(ui, crate::i18n::t("Nenhuma mensagem ainda. As mensagens e reações aparecem também em cima do vídeo, para todos."));
-            }
-            for m in chat.iter().rev().take(80).rev() {
-                ui.horizontal_wrapped(|ui| {
-                    let tex = cache.get(ui.ctx(), &format!("{ns}:{}", m.id), avatars.get(&m.id));
-                    avatar_circle(ui, tex.as_ref(), &m.from, 20.0);
-                    ui.label(RichText::new(&m.from).strong().color(pal().accent));
-                    if m.react {
-                        ui.label(RichText::new(&m.text).size(18.0));
-                    } else {
-                        ui.label(&m.text);
-                    }
-                });
-            }
-        });
-    });
-    ui.horizontal(|ui| {
-        let edit = ui.add(
-            egui::TextEdit::singleline(input)
-                .char_limit(200)
-                .hint_text(crate::i18n::t("Escreva uma mensagem e tecle Enter"))
-                .desired_width(ui.available_width() - 80.0),
-        );
-        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (ui.button(crate::i18n::t("Enviar")).clicked() || enter) && !input.trim().is_empty() {
-            out = Some(std::mem::take(input));
-            edit.request_focus();
+    // Ocupa o que sobra da janela (o campo de texto fica embaixo, sem precisar rolar a página).
+    let height = (ui.clip_rect().bottom() - ui.cursor().top() - 64.0).clamp(140.0, 900.0);
+    egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+        if chat.is_empty() {
+            hint(ui, &crate::tr!("Nenhuma mensagem ainda.", "No messages yet."));
+        }
+        for m in chat.iter().rev().take(80).rev() {
+            ui.horizontal_wrapped(|ui| {
+                let tex = cache.get(ui.ctx(), &format!("{ns}:{}", m.id), avatars.get(&m.id));
+                avatar_circle(ui, tex.as_ref(), &m.from, 20.0);
+                ui.label(RichText::new(&m.from).font(semibold(14.5)));
+                if m.react {
+                    ui.label(RichText::new(&m.text).size(18.0));
+                } else {
+                    ui.label(RichText::new(&m.text).color(pal().text.gamma_multiply(0.85)));
+                }
+            });
         }
     });
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        for r in crate::control::REACTIONS {
-            if ui.add(egui::Button::new(RichText::new(r).size(18.0)).min_size(egui::vec2(40.0, 30.0))).clicked() {
-                out = Some(format!("react:{r}"));
-            }
+        let edit = ui
+            .add(
+                egui::TextEdit::singleline(input)
+                    .char_limit(200)
+                    .margin(egui::Margin::symmetric(10.0, 8.0))
+                    .hint_text(faded(&crate::tr!("Mensagem", "Message")))
+                    .desired_width(ui.available_width() - 124.0),
+            )
+            .on_hover_text(crate::tr!(
+                "As mensagens e reações aparecem também em cima do vídeo, para todos. Enter na janela do vídeo também abre o chat.",
+                "Messages and reactions also show over the video, for everyone. Enter in the video window opens the chat too."
+            ));
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        quiet(ui);
+        ui.menu_button(RichText::new(icon::SMILEY).size(19.0), |ui| {
+            ui.horizontal(|ui| {
+                for r in crate::control::REACTIONS {
+                    if ui.add(egui::Button::new(RichText::new(r).size(18.0)).min_size(egui::vec2(38.0, 32.0))).clicked() {
+                        out = Some(format!("react:{r}"));
+                        ui.close_menu();
+                    }
+                }
+            });
+        })
+        .response
+        .named(&crate::tr!("Reações", "Reactions"));
+        if (icon_button(ui, icon::PAPER_PLANE_RIGHT, crate::i18n::t("Enviar")).clicked() || enter) && !input.trim().is_empty() {
+            out = Some(std::mem::take(input));
+            edit.request_focus();
         }
     });
     out
@@ -734,7 +842,6 @@ fn chat_box(
 enum Tab {
     Host,
     View,
-    Friends,
     Recordings,
     Settings,
 }
@@ -761,11 +868,25 @@ impl Task {
     }
 }
 
+/// Foto do monitor para a miniatura de Transmitir (tirada em segundo plano).
+#[derive(Default)]
+struct MonitorShot {
+    busy: bool,
+    last: isize,
+    when: Option<std::time::Instant>,
+    img: Option<(isize, [usize; 2], Vec<u8>)>,
+}
+
 struct App {
     rt: tokio::runtime::Runtime,
     tab: Tab,
     /// Aba aberta dentro da tela "ao vivo" (transmitindo / assistindo) e a última mensagem lida do chat.
     host_sub: u8,
+    /// Linha de opção aberta em Transmitir (uma por vez).
+    host_row: Option<u8>,
+    /// Miniatura do monitor escolhido: a foto pedida em segundo plano e a textura (por HMONITOR).
+    mon_thumb: Arc<std::sync::Mutex<MonitorShot>>,
+    mon_tex: Option<(isize, egui::TextureHandle)>,
     view_sub: u8,
     host_chat_seen: Option<(String, String)>,
     view_chat_seen: Option<(String, String)>,
@@ -902,6 +1023,9 @@ impl App {
             thumbs: HashMap::new(),
             thumbs_checked: std::time::Instant::now() - Duration::from_secs(60),
             host_sub: 0,
+            host_row: None,
+            mon_thumb: Default::default(),
+            mon_tex: None,
             view_sub: 0,
             host_chat_seen: None,
             view_chat_seen: None,
@@ -1038,72 +1162,123 @@ impl App {
 
     // ---------- aba Transmitir ----------
 
+    /// Linha de opção de Transmitir: uma aberta por vez. Devolve true enquanto estiver aberta.
+    fn opt_row(&mut self, ui: &mut egui::Ui, n: u8, ic: &str, label: &str, value: &str) -> bool {
+        if row(ui, ic, label, value, self.host_row == Some(n)) {
+            self.host_row = if self.host_row == Some(n) { None } else { Some(n) };
+        }
+        self.host_row == Some(n)
+    }
+
+    /// Quadro no topo de Transmitir: uma miniatura do monitor escolhido (ou o nome da janela).
+    fn source_preview(&mut self, ui: &mut egui::Ui) {
+        // Menor quando a janela é baixa, para as opções caberem sem rolar.
+        let height = (ui.clip_rect().height() * 0.27).clamp(90.0, 170.0);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
+        ui.painter().rect_filled(rect, pal().radius, pal().input);
+        let mut drawn = false;
+        if self.src_kind == SrcKind::Monitor {
+            if let Some(m) = self.monitors.get(self.sel_monitor).cloned() {
+                // Uma foto a cada 3 s, só com esta janela em uso (não gasta nada durante o jogo).
+                let mut slot = self.mon_thumb.lock().unwrap();
+                if let Some((hmon, size, rgba)) = slot.img.take() {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                    self.mon_tex = Some((hmon, ui.ctx().load_texture("monitor-thumb", img, egui::TextureOptions::LINEAR)));
+                }
+                let missing = !matches!(&self.mon_tex, Some((h, _)) if *h == m.hmon);
+                let stale = slot.when.map_or(true, |t| t.elapsed() > Duration::from_secs(3));
+                if !slot.busy && ((missing && slot.last != m.hmon) || (stale && ui.input(|i| i.focused))) {
+                    slot.busy = true;
+                    slot.last = m.hmon;
+                    slot.when = Some(std::time::Instant::now());
+                    let (out, ctx, m) = (self.mon_thumb.clone(), ui.ctx().clone(), m.clone());
+                    std::thread::spawn(move || {
+                        let shot = sources::monitor_thumb(&m, 640);
+                        let mut slot = out.lock().unwrap();
+                        slot.busy = false;
+                        slot.img = shot.map(|(size, rgba)| (m.hmon, size, rgba));
+                        ctx.request_repaint();
+                    });
+                }
+                if let Some((_, tex)) = self.mon_tex.as_ref().filter(|(h, _)| *h == m.hmon) {
+                    let s = tex.size_vec2();
+                    let k = (rect.width() / s.x).min(rect.height() / s.y);
+                    egui::Image::new(tex).rounding(pal().radius * 0.6).paint_at(ui, egui::Rect::from_center_size(rect.center(), s * k));
+                    drawn = true;
+                }
+            }
+        }
+        if !drawn {
+            let ic = if self.src_kind == SrcKind::Window { icon::APP_WINDOW } else { icon::MONITOR };
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(38.0), pal().muted);
+        }
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::t("Trocar fonte:").trim_end_matches(':')).clicked() {
+            self.host_row = Some(0);
+        }
+        ui.add_space(4.0);
+        // As linhas de opção ficam coladas (o espaço já faz parte de cada uma).
+        ui.spacing_mut().item_spacing.y = 0.0;
+    }
+
     fn host_ui(&mut self, ui: &mut egui::Ui) {
         let st = state::HOST.lock().unwrap().clone();
         if self.host_running() {
             self.host_live_ui(ui, &st);
             return;
         }
+        if let Some(e) = &st.error {
+            error_box(ui, e);
+        }
+        self.source_preview(ui);
 
-        card(ui, crate::i18n::t("1. Fonte de vídeo"), |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.src_kind, SrcKind::Monitor, crate::i18n::t("\u{E32E}  Monitor"));
-                ui.selectable_value(&mut self.src_kind, SrcKind::Window, crate::i18n::t("\u{E26E}  Janela específica"));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("\u{E094}").on_hover_text(crate::i18n::t("Atualizar listas de monitores, janelas e áudio")).clicked() {
-                        self.refresh();
-                    }
+        // ---- O que transmitir ----
+        let source = match self.src_kind {
+            SrcKind::Monitor => self.monitors.get(self.sel_monitor).map(|m| m.label()).unwrap_or(crate::i18n::t("Monitor 1").into()),
+            SrcKind::Window => self.sel_window.as_ref().map(|(_, t)| t.clone()).unwrap_or(crate::i18n::t("Selecione a janela...").into()),
+        };
+        if self.opt_row(ui, 0, icon::MONITOR, &crate::tr!("Tela", "Screen"), &source) {
+            row_body(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.src_kind, SrcKind::Monitor, crate::i18n::t("\u{E32E}  Monitor"));
+                    ui.selectable_value(&mut self.src_kind, SrcKind::Window, crate::i18n::t("\u{E26E}  Janela específica"))
+                        .on_hover_text(crate::i18n::t("Captura nativa do Windows: a janela pode ser movida, redimensionada ou sobreposta sem interromper a transmissão. Evite minimizá-la."));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        quiet(ui);
+                        if icon_button(ui, "\u{E094}", crate::i18n::t("Atualizar listas de monitores, janelas e áudio")).clicked() {
+                            self.refresh();
+                        }
+                    });
                 });
-            });
-            match self.src_kind {
-                SrcKind::Monitor => {
-                    let sel = self.monitors.get(self.sel_monitor).map(|m| m.label()).unwrap_or(crate::i18n::t("Monitor 1").into());
-                    egui::ComboBox::from_id_salt("monitor")
-                        .width(ui.available_width())
-                        .selected_text(sel)
-                        .show_ui(ui, |ui| {
+                match self.src_kind {
+                    SrcKind::Monitor => {
+                        egui::ComboBox::from_id_salt("monitor").width(ui.available_width()).selected_text(&source).show_ui(ui, |ui| {
                             for (i, m) in self.monitors.iter().enumerate() {
                                 ui.selectable_value(&mut self.sel_monitor, i, m.label());
                             }
                         });
-                }
-                SrcKind::Window => {
-                    let sel = self.sel_window.as_ref().map(|(_, t)| t.clone()).unwrap_or(crate::i18n::t("Selecione a janela...").into());
-                    // A lista se atualiza sozinha (janelas abrem e fecham, ex.: a partida do LoL).
-                    if self.win_refreshed.elapsed() > Duration::from_secs(2) {
-                        self.win_refreshed = std::time::Instant::now();
-                        self.windows = sources::windows_for_picker();
                     }
-                    egui::ComboBox::from_id_salt("window")
-                        .width(ui.available_width())
-                        .selected_text(sel)
-                        .show_ui(ui, |ui| {
+                    SrcKind::Window => {
+                        // A lista se atualiza sozinha (janelas abrem e fecham, ex.: a partida do LoL).
+                        if self.win_refreshed.elapsed() > Duration::from_secs(2) {
+                            self.win_refreshed = std::time::Instant::now();
+                            self.windows = sources::windows_for_picker();
+                        }
+                        let sel = self.sel_window.as_ref().map(|(_, t)| t.clone()).unwrap_or(crate::i18n::t("Selecione a janela...").into());
+                        egui::ComboBox::from_id_salt("window").width(ui.available_width()).selected_text(sel).show_ui(ui, |ui| {
                             for w in &self.windows {
                                 let label = if w.note.is_empty() { w.title.clone() } else { format!("{}   ({})", w.title, w.note) };
                                 ui.selectable_value(&mut self.sel_window, Some((w.hwnd, w.title.clone())), label);
                             }
                         });
-                    hint(ui, crate::i18n::t("Captura nativa do Windows: a janela pode ser movida, redimensionada ou sobreposta sem interromper a transmissão. Evite minimizá-la."));
-                    ui.checkbox(&mut self.follow_game, crate::i18n::t("\u{E26E} Seguir o jogo (cliente do LoL, Riot Client, Steam, Battle.net...)"))
-                        .on_hover_text(crate::i18n::t("Transmitindo o launcher, quando ele abrir o jogo a transmissão passa sozinha para a janela do jogo, e volta para o launcher quando o jogo fechar. Coloque o jogo em tela cheia sem bordas ou em janela."));
+                        ui.checkbox(&mut self.follow_game, crate::i18n::t("\u{E26E} Seguir o jogo (cliente do LoL, Riot Client, Steam, Battle.net...)"))
+                            .on_hover_text(crate::i18n::t("Transmitindo o launcher, quando ele abrir o jogo a transmissão passa sozinha para a janela do jogo, e volta para o launcher quando o jogo fechar. Coloque o jogo em tela cheia sem bordas ou em janela."));
+                    }
                 }
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::t("\u{E6C8} Imagem para quem assiste:"));
-                if let Some(img) = image_combo(ui, "img_setup", Some(self.host_image), false) {
-                    self.host_image = img.unwrap_or_default();
-                    host::set_image(self.host_image);
-                }
+                ui.checkbox(&mut self.preview, crate::i18n::t("\u{E220}  Exibir pré-visualização da transmissão (sem áudio)"))
+                    .on_hover_text(crate::i18n::t("Abre uma janela com a imagem exata recebida pelos espectadores. Se ela estiver no monitor transmitido, \
+                     ocorre o efeito espelho; posicione a pré-visualização em outro monitor."));
             });
-            title_field(ui, &mut self.stream_title, "title_setup");
-            ui.checkbox(&mut self.preview, crate::i18n::t("\u{E220}  Exibir pré-visualização da transmissão (sem áudio)"));
-            hint(
-                ui,
-                crate::i18n::t("Abre uma janela com a imagem exata recebida pelos espectadores. Se ela estiver no monitor transmitido, \
-                 ocorre o efeito espelho; posicione a pré-visualização em outro monitor."),
-            );
-        });
+        }
 
         // Ajusta o padrão de áudio conforme a fonte: janela -> áudio do aplicativo; monitor -> sistema exceto Discord.
         if self.src_kind != self.last_src_kind {
@@ -1115,156 +1290,188 @@ impl App {
             self.last_src_kind = self.src_kind;
         }
 
-        card(ui, crate::i18n::t("2. Áudio"), |ui| {
-            ui.checkbox(&mut self.audio, crate::i18n::t("Transmitir áudio"));
-            ui.add_enabled_ui(self.audio, |ui| {
-                ui.label(crate::i18n::t("Fonte de áudio:"));
-                let window_mode = self.src_kind == SrcKind::Window;
-                egui::ComboBox::from_id_salt("audio_src")
-                    .width(ui.available_width())
-                    .selected_text(self.audio_sel.label())
-                    .show_ui(ui, |ui| {
-                        ui.add_enabled_ui(window_mode, |ui| {
-                            ui.selectable_value(&mut self.audio_sel, AudioSel::GameWindow, AudioSel::GameWindow.label());
-                        });
-                        ui.selectable_value(
-                            &mut self.audio_sel,
-                            AudioSel::AllExceptDiscord,
-                            AudioSel::AllExceptDiscord.label(),
-                        );
-                        if !self.audio_apps.is_empty() {
-                            ui.separator();
-                            ui.label(RichText::new(crate::i18n::t("Aplicativo específico (com áudio ativo)")).small().color(pal().muted));
-                            for (pid, name) in &self.audio_apps {
-                                let v = AudioSel::App { pid: *pid, name: name.clone() };
-                                let l = v.label();
-                                ui.selectable_value(&mut self.audio_sel, v, l);
-                            }
-                        }
-                        ui.separator();
-                        ui.label(RichText::new(crate::i18n::t("Dispositivo de saída (inclui o Discord)")).small().color(pal().muted));
-                        ui.selectable_value(&mut self.audio_sel, AudioSel::DefaultOutput, AudioSel::DefaultOutput.label());
-                        for d in &self.out_devices {
-                            let v = AudioSel::Output(d.clone());
-                            let l = v.label();
-                            ui.selectable_value(&mut self.audio_sel, v, l);
-                        }
-                        ui.separator();
-                        ui.label(RichText::new(crate::i18n::t("Dispositivos de entrada (mixagem estéreo, placa de captura)")).small().color(pal().muted));
-                        for d in &self.in_devices {
-                            let v = AudioSel::Input(d.clone());
-                            let l = v.label();
-                            ui.selectable_value(&mut self.audio_sel, v, l);
-                        }
-                    });
-                match &self.audio_sel {
-                    AudioSel::GameWindow => hint(ui, crate::i18n::t("Somente o áudio do aplicativo transmitido. Discord, navegador e notificações não são incluídos.")),
-                    AudioSel::AllExceptDiscord => hint(
-                        ui,
-                        crate::i18n::t("Todo o áudio do sistema, exceto o Discord. Evita que participantes de uma chamada de voz ouçam o próprio retorno."),
-                    ),
-                    AudioSel::App { .. } => hint(ui, crate::i18n::t("Somente o áudio deste aplicativo. Caso ele não esteja na lista, inicie-o e clique em \u{E094}.")),
-                    AudioSel::DefaultOutput | AudioSel::Output(_) => {
-                        ui.label(
-                            RichText::new(crate::i18n::t("\u{E4E0} Inclui o Discord: durante uma chamada de voz, os participantes ouvirão o retorno das próprias vozes."))
-                                .small()
-                                .color(warn_color()),
-                        );
-                    }
-                    AudioSel::Input(_) => hint(ui, crate::i18n::t("Captura um dispositivo de entrada de áudio.")),
-                }
-
-                ui.add_space(6.0);
-                let mut mic_on = self.mic.is_some();
-                if ui.checkbox(&mut mic_on, crate::i18n::t("\u{E326} Incluir microfone")).changed() {
-                    self.mic = if mic_on { audio::default_input().or_else(|| self.in_devices.first().cloned()) } else { None };
-                }
-                if let Some(cur) = self.mic.clone() {
-                    egui::ComboBox::from_id_salt("mic_dev").width(ui.available_width()).selected_text(&cur).show_ui(ui, |ui| {
-                        for d in &self.in_devices {
-                            ui.selectable_value(&mut self.mic, Some(d.clone()), d);
-                        }
-                    });
-                    ui.label(
-                        RichText::new(crate::i18n::t("\u{E4E0} Mantenha desativado durante chamadas no Discord: sua voz seria reproduzida em duplicidade (pela chamada e pela transmissão)."))
-                            .small()
-                            .color(warn_color()),
-                    );
-                } else {
-                    hint(ui, crate::i18n::t("Desativado (recomendado durante chamadas de voz no Discord)."));
-                }
-            });
-        });
-
-        card(ui, crate::i18n::t("3. Qualidade"), |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.auto_bitrate, true, crate::i18n::t("\u{E2DE} Automático"));
-                ui.selectable_value(&mut self.auto_bitrate, false, crate::i18n::t("\u{E3E2} Fixo"));
-            });
-            let label = if self.auto_bitrate { crate::i18n::t("Mbps (máximo)") } else { crate::i18n::t("Mbps") };
-            ui.add(egui::Slider::new(&mut self.bitrate, 3..=60).text(label));
-            hint(
-                ui,
-                if self.auto_bitrate {
-                    crate::i18n::t("Inicia em 70% do máximo, reduz automaticamente quando há perda de pacotes e volta a aumentar quando a conexão se estabiliza. O ajuste acompanha o espectador com a conexão mais lenta.")
-                } else {
-                    crate::i18n::t("Bitrate constante. Espectadores com conexão insuficiente podem ter travamentos.")
-                },
-            );
-            ui.horizontal(|ui| {
-                ui.label("FPS:");
-                for f in [30, 60, 120] {
-                    ui.selectable_value(&mut self.fps, f, f.to_string());
-                }
-            });
-            egui::CollapsingHeader::new(crate::i18n::t("Avançado")).id_salt("adv_quality").show(ui, |ui| {
-                self.speed_test_ui(ui);
-                ui.add_space(4.0);
-                ui.label(RichText::new(crate::i18n::t("Guia de bitrate")).strong());
-                bitrate_guide(ui, self.bitrate, &mut self.friends);
-            });
-        });
-
-        card(ui, crate::i18n::t("4. Acesso e segurança"), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::t("Senha:"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.password)
-                        .password(true)
-                        .desired_width(ui.available_width())
-                        .hint_text(crate::i18n::t("Recomendado")),
-                );
-            });
-            ui.checkbox(&mut self.approval, crate::i18n::t("Sala de espera: aprovar cada espectador antes de exibir a transmissão"));
-            let trusted = crate::settings::trusted_count();
-            if self.approval && trusted > 0 {
-                ui.horizontal(|ui| {
-                    hint(ui, &crate::tr!(
-                        "{} espectador(es) que você já aprovou entram direto.",
-                        "{} viewer(s) you approved before join directly.",
-                        trusted
-                    ));
-                    if ui.small_button(crate::i18n::t("Esquecer todos")).on_hover_text(crate::i18n::t("Todos voltam a passar pela sala de espera")).clicked() {
-                        crate::settings::clear_trusted();
-                    }
-                });
-            }
-            egui::CollapsingHeader::new(crate::i18n::t("Avançado")).id_salt("adv_access").show(ui, |ui| {
-                ui.checkbox(&mut self.upnp, crate::i18n::t("Abrir porta automaticamente no roteador (UPnP)"));
-                ui.horizontal(|ui| {
-                    ui.label(crate::i18n::t("Encoder:"));
-                    egui::ComboBox::from_id_salt("enc").selected_text(&self.encoder).show_ui(ui, |ui| {
-                        for e in ["auto", "amf", "nvenc", "qsv", "cpu"] {
-                            ui.selectable_value(&mut self.encoder, e.to_string(), e);
-                        }
-                    });
-                });
-            });
-        });
-
-        if let Some(e) = &st.error {
-            error_box(ui, e);
+        // ---- Som ----
+        let sound = if !self.audio {
+            crate::tr!("Sem som", "No sound")
+        } else {
+            let label = self.audio_sel.label();
+            let label = label.trim_start_matches(|c: char| !c.is_alphanumeric());
+            if self.mic.is_some() { crate::tr!("{label}, com microfone", "{label}, with microphone") } else { label.to_string() }
+        };
+        if self.opt_row(ui, 1, icon::SPEAKER_HIGH, &crate::tr!("Som", "Sound"), &sound) {
+            row_body(ui, |ui| self.audio_options(ui));
         }
+
+        // ---- Qualidade ----
+        let quality = if self.auto_bitrate {
+            crate::tr!("Automática até {} Mbps, {} FPS", "Automatic up to {} Mbps, {} FPS", self.bitrate, self.fps)
+        } else {
+            crate::tr!("Fixa em {} Mbps, {} FPS", "Fixed at {} Mbps, {} FPS", self.bitrate, self.fps)
+        };
+        if self.opt_row(ui, 2, icon::LIGHTNING, &crate::tr!("Qualidade", "Quality"), &quality) {
+            row_body(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.auto_bitrate, true, crate::i18n::t("\u{E2DE} Automático"))
+                        .on_hover_text(crate::i18n::t("Inicia em 70% do máximo, reduz automaticamente quando há perda de pacotes e volta a aumentar quando a conexão se estabiliza. O ajuste acompanha o espectador com a conexão mais lenta."));
+                    ui.selectable_value(&mut self.auto_bitrate, false, crate::i18n::t("\u{E3E2} Fixo"))
+                        .on_hover_text(crate::i18n::t("Bitrate constante. Espectadores com conexão insuficiente podem ter travamentos."));
+                });
+                let label = if self.auto_bitrate { crate::i18n::t("Mbps (máximo)") } else { crate::i18n::t("Mbps") };
+                ui.add(egui::Slider::new(&mut self.bitrate, 3..=60).text(label));
+                ui.horizontal(|ui| {
+                    ui.label("FPS:");
+                    for f in [30, 60, 120] {
+                        ui.selectable_value(&mut self.fps, f, f.to_string());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::t("\u{E6C8} Imagem para quem assiste:"));
+                    if let Some(img) = image_combo(ui, "img_setup", Some(self.host_image), false) {
+                        self.host_image = img.unwrap_or_default();
+                        host::set_image(self.host_image);
+                    }
+                });
+                egui::CollapsingHeader::new(crate::i18n::t("Avançado")).id_salt("adv_quality").show(ui, |ui| {
+                    self.speed_test_ui(ui);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(crate::i18n::t("Guia de bitrate")).strong());
+                    bitrate_guide(ui, self.bitrate, &mut self.friends);
+                });
+            });
+        }
+
+        // ---- Acesso ----
+        let access = match (self.approval, self.password.is_empty()) {
+            (true, true) => crate::tr!("Com aprovação", "With approval"),
+            (true, false) => crate::tr!("Com aprovação e senha", "With approval and password"),
+            (false, true) => crate::tr!("Quem tiver o código entra", "Anyone with the code joins"),
+            (false, false) => crate::tr!("Com senha", "With password"),
+        };
+        if self.opt_row(ui, 3, icon::LOCK_SIMPLE, &crate::tr!("Acesso", "Access"), &access) {
+            row_body(ui, |ui| {
+                ui.checkbox(&mut self.approval, crate::i18n::t("Sala de espera: aprovar cada espectador antes de exibir a transmissão"));
+                let trusted = crate::settings::trusted_count();
+                if self.approval && trusted > 0 {
+                    ui.horizontal(|ui| {
+                        hint(ui, &crate::tr!(
+                            "{} espectador(es) que você já aprovou entram direto.",
+                            "{} viewer(s) you approved before join directly.",
+                            trusted
+                        ));
+                        if ui.small_button(crate::i18n::t("Esquecer todos")).on_hover_text(crate::i18n::t("Todos voltam a passar pela sala de espera")).clicked() {
+                            crate::settings::clear_trusted();
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::t("Senha:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.password)
+                            .password(true)
+                            .desired_width(ui.available_width())
+                            .hint_text(faded(crate::i18n::t("Recomendado"))),
+                    );
+                });
+                egui::CollapsingHeader::new(crate::i18n::t("Avançado")).id_salt("adv_access").show(ui, |ui| {
+                    ui.checkbox(&mut self.upnp, crate::i18n::t("Abrir porta automaticamente no roteador (UPnP)"));
+                    ui.horizontal(|ui| {
+                        ui.label(crate::i18n::t("Encoder:"));
+                        egui::ComboBox::from_id_salt("enc").selected_text(&self.encoder).show_ui(ui, |ui| {
+                            for e in ["auto", "amf", "nvenc", "qsv", "cpu"] {
+                                ui.selectable_value(&mut self.encoder, e.to_string(), e);
+                            }
+                        });
+                    });
+                });
+            });
+        }
+
+        // ---- Título (o que os amigos veem no aviso) ----
+        let title = self.stream_title.trim();
+        let title = if title.is_empty() { crate::tr!("O jogo que estiver na tela", "The game on screen") } else { title.to_string() };
+        if self.opt_row(ui, 4, icon::MEGAPHONE, &crate::tr!("Título", "Title"), &title) {
+            row_body(ui, |ui| title_field(ui, &mut self.stream_title, "title_setup"));
+        }
+    }
+
+    /// Opções de som de Transmitir: a fonte e o microfone.
+    fn audio_options(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.audio, crate::i18n::t("Transmitir áudio"));
+        ui.add_enabled_ui(self.audio, |ui| {
+            let window_mode = self.src_kind == SrcKind::Window;
+            let help = match &self.audio_sel {
+                AudioSel::GameWindow => crate::i18n::t("Somente o áudio do aplicativo transmitido. Discord, navegador e notificações não são incluídos."),
+                AudioSel::AllExceptDiscord => crate::i18n::t("Todo o áudio do sistema, exceto o Discord. Evita que participantes de uma chamada de voz ouçam o próprio retorno."),
+                AudioSel::App { .. } => crate::i18n::t("Somente o áudio deste aplicativo. Caso ele não esteja na lista, inicie-o e clique em \u{E094}."),
+                AudioSel::DefaultOutput | AudioSel::Output(_) => "",
+                AudioSel::Input(_) => crate::i18n::t("Captura um dispositivo de entrada de áudio."),
+            };
+            let combo = egui::ComboBox::from_id_salt("audio_src")
+                .width(ui.available_width())
+                .selected_text(self.audio_sel.label())
+                .show_ui(ui, |ui| {
+                    ui.add_enabled_ui(window_mode, |ui| {
+                        ui.selectable_value(&mut self.audio_sel, AudioSel::GameWindow, AudioSel::GameWindow.label());
+                    });
+                    ui.selectable_value(&mut self.audio_sel, AudioSel::AllExceptDiscord, AudioSel::AllExceptDiscord.label());
+                    if !self.audio_apps.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new(crate::i18n::t("Aplicativo específico (com áudio ativo)")).small().color(pal().muted));
+                        for (pid, name) in &self.audio_apps {
+                            let v = AudioSel::App { pid: *pid, name: name.clone() };
+                            let l = v.label();
+                            ui.selectable_value(&mut self.audio_sel, v, l);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new(crate::i18n::t("Dispositivo de saída (inclui o Discord)")).small().color(pal().muted));
+                    ui.selectable_value(&mut self.audio_sel, AudioSel::DefaultOutput, AudioSel::DefaultOutput.label());
+                    for d in &self.out_devices {
+                        let v = AudioSel::Output(d.clone());
+                        let l = v.label();
+                        ui.selectable_value(&mut self.audio_sel, v, l);
+                    }
+                    ui.separator();
+                    ui.label(RichText::new(crate::i18n::t("Dispositivos de entrada (mixagem estéreo, placa de captura)")).small().color(pal().muted));
+                    for d in &self.in_devices {
+                        let v = AudioSel::Input(d.clone());
+                        let l = v.label();
+                        ui.selectable_value(&mut self.audio_sel, v, l);
+                    }
+                })
+                .response;
+            if !help.is_empty() {
+                combo.on_hover_text(help);
+            }
+            if matches!(self.audio_sel, AudioSel::DefaultOutput | AudioSel::Output(_)) {
+                ui.label(
+                    RichText::new(crate::i18n::t("\u{E4E0} Inclui o Discord: durante uma chamada de voz, os participantes ouvirão o retorno das próprias vozes."))
+                        .small()
+                        .color(warn_color()),
+                );
+            }
+
+            let mut mic_on = self.mic.is_some();
+            if ui
+                .checkbox(&mut mic_on, crate::i18n::t("\u{E326} Incluir microfone"))
+                .on_hover_text(crate::i18n::t("Desativado (recomendado durante chamadas de voz no Discord)."))
+                .changed()
+            {
+                self.mic = if mic_on { audio::default_input().or_else(|| self.in_devices.first().cloned()) } else { None };
+            }
+            if let Some(cur) = self.mic.clone() {
+                egui::ComboBox::from_id_salt("mic_dev").width(ui.available_width()).selected_text(&cur).show_ui(ui, |ui| {
+                    for d in &self.in_devices {
+                        ui.selectable_value(&mut self.mic, Some(d.clone()), d);
+                    }
+                });
+                ui.label(
+                    RichText::new(crate::i18n::t("\u{E4E0} Mantenha desativado durante chamadas no Discord: sua voz seria reproduzida em duplicidade (pela chamada e pela transmissão)."))
+                        .small()
+                        .color(warn_color()),
+                );
+            }
+        });
     }
 
     fn host_live_ui(&mut self, ui: &mut egui::Ui, st: &state::HostStatus) {
@@ -1276,7 +1483,7 @@ impl App {
                 });
                 if let Some(p) = *crate::updater::FFMPEG_PROGRESS.lock().unwrap() {
                     ui.label(crate::i18n::t("Baixando o encoder de vídeo (FFmpeg, ~90 MB). Necessário apenas na primeira transmissão."));
-                    ui.add(egui::ProgressBar::new(p).show_percentage());
+                    ui.add(egui::ProgressBar::new(p).show_percentage().fill(pal().accent));
                 } else {
                     hint(ui, crate::i18n::t("Detectando o encoder da placa de vídeo e inicializando a conexão."));
                 }
@@ -1286,6 +1493,7 @@ impl App {
 
         // ---- Cabeçalho: o essencial sempre à vista ----
         card(ui, "", |ui| {
+            tall(ui);
             ui.horizontal(|ui| {
                 pill(ui, crate::i18n::t("AO VIVO"), pal().live);
                 // Trocar monitor/janela sem encerrar a transmissão.
@@ -1319,13 +1527,25 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            ui.columns(4, |c| {
-                stat(&mut c[0], crate::i18n::t("Espectadores"), st.viewers.len().to_string());
-                stat(&mut c[1], crate::i18n::t("Bitrate alvo"), format!("{} Mbps", st.bitrate));
-                stat(&mut c[2], crate::i18n::t("Taxa de saída"), format!("{:.1} Mbps", st.mbps));
-                stat(&mut c[3], crate::i18n::t("Upload total"), format!("{:.0} Mbps", st.mbps * st.viewers.len() as f64));
-            });
-            ui.add_space(4.0);
+            // Números numa linha só (os detalhes aparecem ao passar o mouse; o gráfico fica em Ajustes).
+            ui.label(
+                RichText::new(crate::tr!(
+                    "{} assistindo  ·  {:.1} Mbps",
+                    "{} watching  ·  {:.1} Mbps",
+                    st.viewers.len(),
+                    st.mbps
+                ))
+                .color(pal().muted),
+            )
+            .on_hover_text(format!(
+                "{}: {} Mbps\n{}: {:.1} Mbps\n{}: {:.0} Mbps",
+                crate::i18n::t("Bitrate alvo"),
+                st.bitrate,
+                crate::i18n::t("Taxa de saída"),
+                st.mbps,
+                crate::i18n::t("Upload total"),
+                st.mbps * st.viewers.len() as f64
+            ));
 
             // Ações rápidas.
             ui.horizontal_wrapped(|ui| {
@@ -1337,19 +1557,23 @@ impl App {
                     {
                         host::set_privacy(false);
                     }
-                } else if ui
-                    .button(crate::i18n::t("\u{E224} Modo privacidade"))
-                    .on_hover_text(crate::i18n::t("Os espectadores veem \"Volto já\" em vez da sua tela, sem som, até você voltar. Atalho: Ctrl+F9 (funciona dentro do jogo)."))
-                    .clicked()
+                }
+                quiet(ui);
+                ui.spacing_mut().button_padding.x = 8.0;
+                if !st.privacy
+                    && ui
+                        .button(crate::tr!("\u{E224} Privacidade", "\u{E224} Privacy"))
+                        .on_hover_text(crate::i18n::t("Os espectadores veem \"Volto já\" em vez da sua tela, sem som, até você voltar. Atalho: Ctrl+F9 (funciona dentro do jogo)."))
+                        .clicked()
                 {
                     host::set_privacy(true);
                 }
                 let rec_label = match &st.recording {
                     Some((t, _)) => {
                         let s = t.elapsed().as_secs();
-                        crate::tr!("\u{E46E} Parar gravação ({:02}:{:02})", "\u{E46E} Stop recording ({:02}:{:02})", s / 60, s % 60)
+                        RichText::new(crate::tr!("\u{E46E} Parar gravação ({:02}:{:02})", "\u{E46E} Stop recording ({:02}:{:02})", s / 60, s % 60)).color(pal().live)
                     }
-                    None => crate::i18n::t("\u{E3EE} Gravar").to_string(),
+                    None => RichText::new(crate::i18n::t("\u{E3EE} Gravar")),
                 };
                 if ui
                     .button(rec_label)
@@ -1359,7 +1583,7 @@ impl App {
                     host::toggle_record();
                 }
                 if ui
-                    .add_enabled(crate::settings::replay(), egui::Button::new(crate::i18n::t("\u{E248} Salvar replay (30 s)")))
+                    .add_enabled(crate::settings::replay(), egui::Button::new(crate::tr!("\u{E248} Replay", "\u{E248} Replay")))
                     .on_hover_text(crate::i18n::t("Salva os últimos 30 segundos da transmissão. Atalho: Ctrl+F10 (funciona dentro do jogo)."))
                     .clicked()
                 {
@@ -1382,8 +1606,12 @@ impl App {
                         crate::room::call_friends();
                     }
                 }
-                let label = if st.preview_open { crate::i18n::t("\u{E224}  Ocultar pré-visualização") } else { crate::i18n::t("\u{E220}  Exibir pré-visualização") };
-                if ui.button(label).clicked() {
+                let (label, tip) = if st.preview_open {
+                    (crate::tr!("\u{E224} Prévia", "\u{E224} Preview"), crate::i18n::t("\u{E224}  Ocultar pré-visualização"))
+                } else {
+                    (crate::tr!("\u{E220} Prévia", "\u{E220} Preview"), crate::i18n::t("\u{E220}  Exibir pré-visualização"))
+                };
+                if ui.button(label).on_hover_text(tip).clicked() {
                     self.preview = !st.preview_open;
                     host::set_preview(self.preview);
                 }
@@ -1393,7 +1621,7 @@ impl App {
             if let Some(room) = &st.room {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(crate::i18n::t("Código da sala")).small().color(pal().muted));
-                    ui.label(RichText::new(room).font(semibold(17.0)).monospace().color(pal().accent));
+                    ui.label(RichText::new(room).size(17.0).monospace());
                     if ui.small_button("\u{E1CA}").on_hover_text(crate::i18n::t("Copiar código da sala")).clicked() {
                         ui.output_mut(|o| o.copied_text = room.clone());
                     }
@@ -1460,7 +1688,7 @@ impl App {
             }
             if let Some(f) = &st.follow {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(f).small().color(pal().accent));
+                    ui.label(RichText::new(f).small().color(pal().muted));
                     if ui.small_button(crate::i18n::t("Desligar")).on_hover_text(crate::i18n::t("Para de trocar sozinho entre o launcher e o jogo")).clicked() {
                         self.follow_game = false;
                         host::set_follow(false);
@@ -1489,10 +1717,10 @@ impl App {
             ui,
             &mut self.host_sub,
             &[
-                (crate::tr!("\u{E4D6} Espectadores ({})", "\u{E4D6} Viewers ({})", st.viewers.len()), waiting),
-                ("\u{E17C} Chat".to_string(), if hs == 1 { 0 } else { unread }),
-                (crate::tr!("\u{E2E2} Convite", "\u{E2E2} Invite"), 0),
-                (crate::tr!("\u{E434} Ajustes", "\u{E434} Settings"), 0),
+                (crate::tr!("Espectadores ({})", "Viewers ({})", st.viewers.len()), waiting),
+                ("Chat".to_string(), if hs == 1 { 0 } else { unread }),
+                (crate::tr!("Convite", "Invite"), 0),
+                (crate::tr!("Ajustes", "Settings"), 0),
             ],
         );
         if self.host_sub == 1 {
@@ -1563,49 +1791,45 @@ impl App {
                 ));
             }
             let warn = warn_color();
-            for v in &st.viewers {
-                egui::Frame::none().fill(pal().input).rounding(pal().radius * 0.8).inner_margin(8.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let tex = avatars.get(ui.ctx(), &format!("h:{}", v.id), st.avatars.get(&v.id));
-                        avatar_circle(ui, tex.as_ref(), &v.name, 34.0);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&v.name).font(semibold(14.5)));
-                                if v.name != v.ip {
-                                    ui.label(RichText::new(&v.ip).small().color(pal().muted));
-                                }
-                                if v.low {
-                                    ui.label(RichText::new(crate::i18n::t("\u{E9C0} versão leve")).small().color(warn)).on_hover_text(crate::i18n::t(
-                                        "A conexão dele está mais fraca que a dos outros: ele recebe uma versão mais leve (720p, 30 FPS) e os outros continuam na qualidade normal. Volta sozinho quando a conexão melhorar.",
-                                    ));
-                                }
-                                if v.version.is_empty() {
-                                    ui.label(RichText::new(crate::i18n::t("versão antiga")).small().color(warn))
-                                        .on_hover_text(crate::i18n::t("Sem chat e lista da sala. Peça para ele abrir o GameStream de novo para atualizar."));
-                                } else if v.version != crate::updater::VERSION {
-                                    ui.label(RichText::new(format!("v{}", v.version)).small().color(pal().muted));
-                                }
-                            });
-                            let loss_col = if v.loss >= 2.0 { warn } else { pal().muted };
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("ping {} ms", v.ping_ms)).small().color(pal().muted));
-                                ui.label(RichText::new(crate::tr!("perda {:.1}%", "loss {:.1}%", v.loss)).small().color(loss_col));
-                                ui.label(RichText::new(format!("{:.1} Mbps", v.mbps)).small().color(pal().muted));
-                            });
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button(crate::i18n::t("Remover"))
-                                .on_hover_text(crate::i18n::t("Desconecta, bloqueia até o fim da transmissão e esquece a aprovação (volta a passar pela sala de espera)"))
-                                .clicked()
-                            {
-                                host::kick(&v.key);
-                            }
-                        });
+            for (i, v) in st.viewers.iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    let tex = avatars.get(ui.ctx(), &format!("h:{}", v.id), st.avatars.get(&v.id));
+                    avatar_circle(ui, tex.as_ref(), &v.name, 34.0);
+                    ui.label(RichText::new(&v.name).font(semibold(14.5))).on_hover_text(format!(
+                        "{}\nping {} ms  ·  {}  ·  {:.1} Mbps{}",
+                        v.ip,
+                        v.ping_ms,
+                        crate::tr!("perda {:.1}%", "loss {:.1}%", v.loss),
+                        v.mbps,
+                        if v.version.is_empty() { String::new() } else { format!("\nv{}", v.version) }
+                    ));
+                    ui.label(RichText::new(format!("{} ms", v.ping_ms)).small().color(pal().muted));
+                    if v.loss >= 2.0 {
+                        ui.label(RichText::new(crate::tr!("perda {:.1}%", "loss {:.1}%", v.loss)).small().color(warn));
+                    }
+                    if v.low {
+                        ui.label(RichText::new(crate::i18n::t("\u{E9C0} versão leve")).small().color(warn)).on_hover_text(crate::i18n::t(
+                            "A conexão dele está mais fraca que a dos outros: ele recebe uma versão mais leve (720p, 30 FPS) e os outros continuam na qualidade normal. Volta sozinho quando a conexão melhorar.",
+                        ));
+                    }
+                    if v.version.is_empty() {
+                        ui.label(RichText::new(crate::i18n::t("versão antiga")).small().color(warn))
+                            .on_hover_text(crate::i18n::t("Sem chat e lista da sala. Peça para ele abrir o GameStream de novo para atualizar."));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        quiet(ui);
+                        if ui
+                            .small_button(RichText::new(crate::i18n::t("Remover")).color(pal().muted))
+                            .on_hover_text(crate::i18n::t("Desconecta, bloqueia até o fim da transmissão e esquece a aprovação (volta a passar pela sala de espera)"))
+                            .clicked()
+                        {
+                            host::kick(&v.key);
+                        }
                     });
                 });
-                ui.add_space(4.0);
             }
         });
     }
@@ -1637,10 +1861,7 @@ impl App {
             });
         }
 
-        card(ui, crate::i18n::t("Convite"), |ui| {
-            if st.room.is_some() {
-                hint(ui, crate::i18n::t("Espectadores podem digitar o código da sala ou colar o convite completo; a conexão é liberada automaticamente."));
-            }
+        card_help(ui, crate::i18n::t("Convite"), crate::i18n::t("Espectadores podem digitar o código da sala ou colar o convite completo; a conexão é liberada automaticamente."), |ui| {
             // O convite completo (GS-...) só é necessário sem o servidor de salas: com ele no ar,
             // o código da sala e o link já entregam esse convite automaticamente.
             if !st.room_online {
@@ -1722,7 +1943,7 @@ impl App {
                     crate::i18n::t("Se um espectador não conseguir conectar, ele receberá um código de resposta (GS-R-...). Cole o código aqui para liberar a conexão através do firewall do seu roteador."),
                 );
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.reply_input).hint_text("GS-R-...").desired_width(ui.available_width() - 90.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.reply_input).hint_text(faded("GS-R-...")).desired_width(ui.available_width() - 90.0));
                     if ui.add_enabled(!self.reply_input.trim().is_empty(), egui::Button::new(crate::i18n::t("Liberar"))).clicked() {
                         self.reply_msg = Some(match host::release_viewer(&self.reply_input) {
                             Ok(_) => {
@@ -1743,7 +1964,7 @@ impl App {
 
     /// Aba "Ajustes" da transmissão: replay e pasta, imagem, câmera e o gráfico.
     fn host_settings_tab(&mut self, ui: &mut egui::Ui, st: &state::HostStatus) {
-        card(ui, crate::i18n::t("\u{E8C2} Privacidade, gravação e replay"), |ui| {
+        card_help(ui, crate::i18n::t("\u{E8C2} Privacidade, gravação e replay"), crate::i18n::t("Atalhos durante o jogo: Ctrl+F9 = modo privacidade · Ctrl+F10 = salvar replay."), |ui| {
             ui.horizontal(|ui| {
                 let mut replay_on = crate::settings::replay();
                 if ui
@@ -1787,9 +2008,8 @@ impl App {
                     crate::settings::set_videos_dir(None);
                 }
             });
-            hint(ui, crate::i18n::t("Atalhos durante o jogo: Ctrl+F9 = modo privacidade · Ctrl+F10 = salvar replay."));
         });
-        card(ui, crate::i18n::t("\u{E6C8} Imagem para quem assiste"), |ui| {
+        card_help(ui, crate::i18n::t("\u{E6C8} Imagem para quem assiste"), crate::i18n::t("Como o controle de imagem de uma TV: o ajuste é aplicado no player de quem assiste (na placa de vídeo dele), então não pesa na transmissão nem perde qualidade. Cada espectador pode trocar só para ele. A gravação fica sem o ajuste."), |ui| {
             if let Some(img) = image_combo(ui, "img_host", Some(self.host_image), false) {
                 self.host_image = img.unwrap_or_default();
                 host::set_image(self.host_image);
@@ -1798,7 +2018,6 @@ impl App {
                 self.host_image = img;
                 host::set_image(img);
             }
-            hint(ui, crate::i18n::t("Como o controle de imagem de uma TV: o ajuste é aplicado no player de quem assiste (na placa de vídeo dele), então não pesa na transmissão nem perde qualidade. Cada espectador pode trocar só para ele. A gravação fica sem o ajuste."));
         });
         self.cam_card(ui, true, st.cam_on, st.cam_error.clone());
         card(ui, crate::tr!("\u{E154} Transmissão", "\u{E154} Stream").as_str(), |ui| {
@@ -1820,50 +2039,57 @@ impl App {
             return;
         }
 
-        card(ui, crate::i18n::t("Conectar a uma transmissão"), |ui| {
-            ui.add_enabled_ui(!running, |ui| {
-                ui.label(crate::i18n::t("Convite:"));
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.invite)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text(crate::i18n::t("Cole o convite (GS-...) ou digite o código da sala (ex.: KX7-92B)")),
-                );
-                ui.horizontal(|ui| {
-                    ui.label(crate::i18n::t("Senha:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.view_password).password(true).desired_width(ui.available_width()));
-                });
-                ui.label(crate::i18n::t("Saída de áudio:"));
-                let sel = self.view_out.clone().unwrap_or(crate::i18n::t("Padrão do Windows").into());
-                egui::ComboBox::from_id_salt("view_out").width(ui.available_width()).selected_text(sel).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.view_out, None, crate::i18n::t("Padrão do Windows"));
-                    for d in &self.out_devices {
-                        ui.selectable_value(&mut self.view_out, Some(d.clone()), format!("\u{E44A} {d}"));
-                    }
-                });
-            });
-        });
-
-        if !running {
-            // Atalho: amigos ao vivo agora (a lista completa fica em "Amigos", no menu à esquerda).
-            if let Some(code) = self.friends_card(ui, true) {
-                *crate::link::PENDING.lock().unwrap() = Some(code);
-            }
-        }
-
         if vs.phase == ViewPhase::Error && !running {
             error_box(ui, &vs.text);
         }
-        if !running && vs.phase == ViewPhase::Idle {
-            if let Some(n) = &vs.notice {
-                card(ui, "", |ui| {
-                    ui.label(RichText::new(n).size(16.0).strong());
-                    hint(ui, crate::i18n::t("Quando a pessoa voltar a transmitir, a sala aparece como AO VIVO em \"Salas recentes\"; é só clicar em Entrar."));
-                });
+        if !running {
+            if vs.phase == ViewPhase::Idle {
+                if let Some(n) = &vs.notice {
+                    card(ui, "", |ui| {
+                        ui.label(RichText::new(n).size(16.0).strong());
+                    });
+                }
             }
-        }
-        if running {
+            if let Some(code) = self.friends_card(ui) {
+                // Mesmo caminho do link de convite (troca de sala se já estiver assistindo).
+                *crate::link::PENDING.lock().unwrap() = Some(code);
+            }
+            let title = crate::tr!("Entrar com um código", "Join with a code");
+            card(ui, &title, |ui| {
+                ui.horizontal(|ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.invite)
+                            .margin(egui::Margin::symmetric(10.0, 8.0))
+                            .desired_width(ui.available_width() - 130.0)
+                            .hint_text(faded(&crate::tr!("Código da sala (KX7-92B) ou convite", "Room code (KX7-92B) or invite"))),
+                    );
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let ready = !self.invite.trim().is_empty();
+                    let mut b = egui::Button::new(RichText::new(crate::tr!("Entrar", "Join")).font(semibold(14.5)).color(if ready { pal().on_accent } else { pal().muted }))
+                        .min_size(egui::vec2(100.0, 35.0));
+                    if ready {
+                        b = b.fill(pal().accent);
+                    }
+                    if (ui.add_enabled(ready, b).clicked() || enter) && ready {
+                        self.start_view();
+                    }
+                });
+                egui::CollapsingHeader::new(crate::tr!("Senha e saída de som", "Password and sound output")).id_salt("view_opts").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::i18n::t("Senha:"));
+                        ui.add(egui::TextEdit::singleline(&mut self.view_password).password(true).desired_width(ui.available_width()));
+                    });
+                    ui.label(crate::i18n::t("Saída de áudio:"));
+                    let sel = self.view_out.clone().unwrap_or(crate::i18n::t("Padrão do Windows").into());
+                    egui::ComboBox::from_id_salt("view_out").width(ui.available_width()).selected_text(sel).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.view_out, None, crate::i18n::t("Padrão do Windows"));
+                        for d in &self.out_devices {
+                            ui.selectable_value(&mut self.view_out, Some(d.clone()), format!("\u{E44A} {d}"));
+                        }
+                    });
+                });
+            });
+        } else {
             card(ui, "", |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -1906,84 +2132,103 @@ impl App {
         // Volume e janela: a mesma informação do painel dentro da janela do vídeo (sincronizado nos dois sentidos).
         let mut ctl = state::VIEW_CTL.lock().unwrap().clone();
 
-        // ---- Cabeçalho: com quem, como está a conexão e os controles do vídeo ----
+        // ---- Cabeçalho: com quem, a conexão em uma linha e os controles do vídeo ----
         card(ui, "", |ui| {
+            let s = &vs.stats;
+            let warn = warn_color();
             ui.horizontal(|ui| {
-                pill(ui, crate::i18n::t("CONECTADO"), pal().ok);
                 let name = if vs.host_name.is_empty() { vs.peer.clone() } else { vs.host_name.clone() };
-                ui.label(RichText::new(name).font(semibold(16.0)));
-                let (icon, col, tip) = if vs.verified {
-                    (
-                        "\u{E40C}",
-                        pal().ok,
+                let png = vs.roster.iter().find(|m| m.host).and_then(|m| vs.avatars.get(&m.id));
+                let tex = self.avatars.get(ui.ctx(), "v:host", png);
+                avatar_circle(ui, tex.as_ref(), &name, 42.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(&name).font(semibold(17.0)));
+                    // O jogo (ou o título) que o transmissor está mostrando.
+                    let playing = crate::room::parse_code(&self.invite).and_then(|c| crate::notify::rooms().get(&c).and_then(|i| i.activity.clone()));
+                    let playing = playing.map_or_else(|| crate::tr!("Ao vivo", "Live"), |a| a.text);
+                    ui.label(RichText::new(playing).small().color(pal().muted));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (col, extra) = if s.loss >= 2.0 {
+                        (warn, crate::tr!("  ·  perda {:.1}%", "  ·  loss {:.1}%", s.loss))
+                    } else {
+                        (pal().ok, String::new())
+                    };
+                    let safe = if vs.verified {
                         crate::tr!(
                             "Conexão criptografada · identidade do transmissor verificada · código {}",
                             "Encrypted connection · streamer identity verified · code {}",
                             vs.code
-                        ),
-                    )
-                } else {
-                    (
-                        "\u{E4E0}",
-                        warn_color(),
+                        )
+                    } else {
                         crate::tr!(
                             "Conexão criptografada, porém a identidade do transmissor não foi verificada (conexão por IP) · código {}",
                             "Encrypted connection, but the streamer's identity was not verified (IP connection) · code {}",
                             vs.code
-                        ),
-                    )
-                };
-                ui.label(RichText::new(icon).color(col)).on_hover_text(tip);
-                if !vs.host_name.is_empty() {
-                    ui.label(RichText::new(&vs.peer).small().color(pal().muted));
-                }
-            });
-            ui.add_space(4.0);
-            let s = &vs.stats;
-            let warn = warn_color();
-            ui.columns(4, |c| {
-                stat(&mut c[0], crate::i18n::t("Ping"), format!("{} ms", s.ping_ms));
-                stat(&mut c[1], crate::i18n::t("FPS"), s.fps.to_string());
-                c[2].vertical(|ui| {
-                    ui.label(RichText::new(crate::i18n::t("Perda de pacotes")).small().color(pal().muted));
-                    let col = if s.loss >= 2.0 { warn } else { pal().text };
-                    ui.label(RichText::new(format!("{:.1}%", s.loss)).size(20.0).strong().color(col));
+                        )
+                    };
+                    ui.label(RichText::new(format!("{} ms  ·  {} FPS{extra}", s.ping_ms, s.fps)).small().color(col)).on_hover_text(format!(
+                        "{}: {:.1}%\n{}: {:.1} Mbps\n{}\n\n{safe}",
+                        crate::i18n::t("Perda de pacotes"),
+                        s.loss,
+                        crate::i18n::t("Taxa recebida"),
+                        s.mbps,
+                        vs.peer
+                    ));
+                    if !vs.verified {
+                        ui.label(RichText::new("\u{E4E0}").color(warn)).on_hover_text(safe);
+                    }
                 });
-                stat(&mut c[3], crate::i18n::t("Taxa recebida"), format!("{:.1} Mbps", s.mbps));
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             // Som e janela do vídeo.
-            ui.horizontal_wrapped(|ui| {
-                let icon = if ctl.muted { "\u{E458}" } else { "\u{E450}" };
-                if ui
-                    .button(RichText::new(icon).size(16.0))
-                    .on_hover_text(if ctl.muted { crate::i18n::t("Ativar som") } else { crate::i18n::t("Silenciar") })
-                    .clicked()
-                {
+            tall(ui);
+            ui.horizontal(|ui| {
+                quiet(ui);
+                let (ic, tip) = if ctl.muted { ("\u{E458}", crate::i18n::t("Ativar som")) } else { ("\u{E450}", crate::i18n::t("Silenciar")) };
+                if icon_button(ui, ic, tip).clicked() {
                     ctl.muted = !ctl.muted;
                 }
                 let mut pct = ctl.volume * 100.0;
+                ui.spacing_mut().slider_width = (ui.available_width() - 210.0).max(100.0);
                 if ui.add_enabled(!ctl.muted, egui::Slider::new(&mut pct, 0.0..=200.0).fixed_decimals(0).suffix("%")).changed() {
                     ctl.volume = pct / 100.0;
                 }
-                if ui.button(crate::tr!("\u{E1D0} Tela cheia", "\u{E1D0} Fullscreen")).clicked() {
-                    ctl.fullscreen_toggles += 1;
-                }
-                if ui
-                    .add_enabled(crate::settings::replay(), egui::Button::new(crate::tr!("\u{EAE0} Salvar clipe (30 s)", "\u{EAE0} Save clip (30 s)")))
-                    .on_hover_text(crate::tr!(
-                        "Salva em vídeo os últimos 30 segundos do que você está assistindo, com som. Vai para Gravações. Atalho: Ctrl+F10 (funciona com o vídeo em tela cheia).",
-                        "Saves the last 30 seconds of what you're watching as a video, with sound. It goes to Recordings. Shortcut: Ctrl+F10 (works with the video in fullscreen)."
-                    ))
-                    .on_disabled_hover_text(crate::tr!("Ligue \"Guardar os últimos 30 segundos\" em Ajustes.", "Turn on \"Keep the last 30 seconds\" in Settings."))
-                    .clicked()
-                {
-                    crate::clip::save();
-                }
-                ui.checkbox(&mut ctl.on_top, crate::i18n::t("Manter sobre as demais janelas"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.menu_button(RichText::new(icon::DOTS_THREE).size(21.0), |ui| {
+                        ui.set_min_width(210.0);
+                        if ui.button(crate::tr!("\u{E434} Ajustes", "\u{E434} Settings")).clicked() {
+                            self.view_sub = 2;
+                            ui.close_menu();
+                        }
+                        if ui.button(crate::tr!("\u{E000} Conexão", "\u{E000} Connection")).clicked() {
+                            self.view_sub = 3;
+                            ui.close_menu();
+                        }
+                        ui.checkbox(&mut ctl.on_top, crate::i18n::t("Manter sobre as demais janelas"));
+                    })
+                    .response
+                    .named(&crate::tr!("Mais opções", "More options"));
+                    if icon_button(ui, icon::CORNERS_OUT, &crate::tr!("Tela cheia", "Fullscreen")).clicked() {
+                        ctl.fullscreen_toggles += 1;
+                    }
+                    ui.add_enabled_ui(crate::settings::replay(), |ui| {
+                        if icon_button(ui, icon::SCISSORS, &crate::tr!(
+                            "Salvar clipe: guarda em vídeo os últimos 30 segundos do que você está assistindo, com som. Vai para Gravações. Atalho: Ctrl+F10 (funciona com o vídeo em tela cheia).",
+                            "Save clip: keeps the last 30 seconds of what you're watching as a video, with sound. It goes to Recordings. Shortcut: Ctrl+F10 (works with the video in fullscreen)."
+                        ))
+                        .on_disabled_hover_text(crate::tr!("Ligue \"Guardar os últimos 30 segundos\" em Ajustes.", "Turn on \"Keep the last 30 seconds\" in Settings."))
+                        .clicked()
+                        {
+                            crate::clip::save();
+                        }
+                    });
+                });
             });
             if vs.privacy {
-                ui.label(RichText::new(crate::i18n::t("\u{E39E} O transmissor pausou a imagem por um instante (modo privacidade). Volta já.")).strong().color(warn_color()));
+                ui.label(RichText::new(crate::i18n::t("\u{E39E} O transmissor pausou a imagem por um instante (modo privacidade). Volta já.")).strong().color(warn));
             }
             if vs.low {
                 ui.label(RichText::new(crate::i18n::t("\u{E9C0} Sua conexão está mais fraca que a dos outros: você recebe a versão leve (720p, 30 FPS) para não travar. Volta à qualidade normal sozinho.")).small().color(pal().muted));
@@ -1992,24 +2237,39 @@ impl App {
                 hint(ui, crate::i18n::t("Perda de pacotes elevada: a conexão (ou o Wi-Fi) está instável. Com bitrate automático, o transmissor reduzirá a taxa."));
             }
             if vs.host_version.as_deref() == Some("") {
-                ui.label(RichText::new(crate::i18n::t("\u{E4E0} O transmissor está numa versão antiga do GameStream")).strong().color(warn_color()));
-                hint(ui, crate::i18n::t("O vídeo e o som funcionam, mas o chat e a lista da sala só aparecem quando os dois estiverem na versão nova. Peça para ele fechar e abrir o GameStream: a atualização é automática."));
+                ui.label(RichText::new(crate::i18n::t("\u{E4E0} O transmissor está numa versão antiga do GameStream")).strong().color(warn))
+                    .on_hover_text(crate::i18n::t("O vídeo e o som funcionam, mas o chat e a lista da sala só aparecem quando os dois estiverem na versão nova. Peça para ele fechar e abrir o GameStream: a atualização é automática."));
             }
         });
 
-        // ---- Abas ----
+        // ---- Chat e Sala em abas; Ajustes e Conexão abrem pelo menu "⋯" ----
         let unread = unread_chat(&vs.chat, &vs.my_id, &self.view_chat_seen);
-        let vsub = self.view_sub;
-        sub_tabs(
-            ui,
-            &mut self.view_sub,
-            &[
-                ("\u{E17C} Chat".to_string(), if vsub == 0 { 0 } else { unread }),
-                (crate::tr!("\u{E4D6} Sala ({})", "\u{E4D6} Room ({})", vs.roster.len()), 0),
-                (crate::tr!("\u{E434} Ajustes", "\u{E434} Settings"), 0),
-                (crate::tr!("\u{E000} Conexão", "\u{E000} Connection"), 0),
-            ],
-        );
+        if self.view_sub < 2 {
+            let vsub = self.view_sub;
+            sub_tabs(
+                ui,
+                &mut self.view_sub,
+                &[
+                    ("Chat".to_string(), if vsub == 0 { 0 } else { unread }),
+                    (crate::tr!("Sala ({})", "Room ({})", vs.roster.len()), 0),
+                ],
+            );
+        } else {
+            ui.horizontal(|ui| {
+                let title = if self.view_sub == 2 { crate::tr!("Ajustes", "Settings") } else { crate::tr!("Conexão", "Connection") };
+                ui.scope(|ui| {
+                    quiet(ui);
+                    if icon_button(ui, icon::ARROW_LEFT, &crate::tr!("Voltar para o chat", "Back to chat")).clicked() {
+                        self.view_sub = 0;
+                    }
+                });
+                ui.label(RichText::new(title).font(semibold(15.0)));
+                if unread > 0 {
+                    ui.label(RichText::new(crate::tr!("{unread} mensagem(ns) nova(s)", "{unread} new message(s)")).small().color(pal().live));
+                }
+            });
+            ui.add_space(6.0);
+        }
         if self.view_sub == 0 {
             self.view_chat_seen = chat_tail(&vs.chat);
         }
@@ -2027,10 +2287,6 @@ impl App {
                             None => viewer::send_chat(&msg),
                         }
                     }
-                    hint(ui, &crate::tr!(
-                        "Enter na janela do vídeo também abre o chat (aparece em cima do vídeo para todos).",
-                        "Enter in the video window also opens the chat (shown over the video for everyone)."
-                    ));
                 });
             }
             1 => {
@@ -2062,7 +2318,7 @@ impl App {
             }
             2 => {
                 if vs.has_control {
-                    card(ui, crate::i18n::t("\u{E6C8} Imagem"), |ui| {
+                    card_help(ui, crate::i18n::t("\u{E6C8} Imagem"), crate::i18n::t("Ajuste de cor só na sua tela (feito pela sua placa de vídeo, sem perder qualidade)."), |ui| {
                         let host_desc = vs.host_image.describe();
                         ui.horizontal(|ui| {
                             if let Some(img) = image_combo(ui, "img_view", self.view_image, true) {
@@ -2079,10 +2335,10 @@ impl App {
                                 viewer::set_image_override(Some(img));
                             }
                         }
-                        hint(ui, crate::i18n::t("Ajuste de cor só na sua tela (feito pela sua placa de vídeo, sem perder qualidade)."));
                     });
                 }
                 card(ui, crate::i18n::t("Som"), |ui| {
+                    tall(ui);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(crate::i18n::t("\u{E44A} Sincronia do som")).color(pal().muted));
                         if ui
@@ -2093,9 +2349,8 @@ impl App {
                             crate::audio::set_audio_delay(self.audio_delay);
                         }
                     });
-                    hint(ui, crate::i18n::t("Som adiantado em relação à imagem? Atrase o som até a voz e os efeitos casarem com a imagem (vale na hora)."));
                 });
-                card(ui, &crate::tr!("\u{EAE0} Clipe", "\u{EAE0} Clip"), |ui| {
+                card_help(ui, &crate::tr!("\u{EAE0} Clipe", "\u{EAE0} Clip"), &crate::tr!("Ctrl+F10 salva o clipe em Gravações.", "Ctrl+F10 saves the clip to Recordings."), |ui| {
                     ui.horizontal(|ui| {
                         let mut on = crate::settings::replay();
                         if ui
@@ -2110,7 +2365,6 @@ impl App {
                             hint(ui, &crate::tr!("{} s guardados", "{} s stored", secs));
                         }
                     });
-                    hint(ui, &crate::tr!("Ctrl+F10 salva o clipe em Gravações.", "Ctrl+F10 saves the clip to Recordings."));
                 });
                 card(ui, crate::i18n::t("Controles na janela de vídeo"), |ui| {
                     for (k, v) in [
@@ -2127,7 +2381,7 @@ impl App {
                         (crate::i18n::t("Botão direito"), crate::i18n::t("aponta um lugar no vídeo para todos (some em 1 segundo)")),
                     ] {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(k).strong().color(pal().accent));
+                            ui.label(RichText::new(k).strong());
                             ui.label(RichText::new(v).color(pal().muted));
                         });
                     }
@@ -2140,7 +2394,7 @@ impl App {
                     let col = |f: fn(&state::Sample) -> f32| h.iter().map(f).collect::<Vec<f32>>();
                     let warn = warn_color();
                     ui.columns(2, |c| {
-                        line_chart(&mut c[0], crate::i18n::t("Ping"), "ms", &col(|s| s.ping), pal().accent, None);
+                        line_chart(&mut c[0], crate::i18n::t("Ping"), "ms", &col(|s| s.ping), pal().text, None);
                         line_chart(&mut c[1], crate::i18n::t("Perda de pacotes"), "%", &col(|s| s.loss), warn, None);
                     });
                     ui.add_space(4.0);
@@ -2148,7 +2402,6 @@ impl App {
                         line_chart(&mut c[0], crate::i18n::t("Taxa recebida"), "Mbps", &col(|s| s.mbps), pal().ok, None);
                         line_chart(&mut c[1], crate::i18n::t("FPS"), "", &col(|s| s.fps), if pal().light { Color32::from_rgb(30, 102, 245) } else { Color32::from_rgb(120, 180, 255) }, None);
                     });
-                    hint(ui, crate::i18n::t("Picos de ping ou de perda que se repetem indicam Wi-Fi ou conexão instável."));
                     // Indicador de áudio recebido: mostra se o som está chegando (e se está em silêncio).
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(crate::i18n::t("Áudio recebido:")).small().color(pal().muted));
@@ -2186,101 +2439,85 @@ impl App {
     /// Barra fixa no rodapé com o botão principal da aba atual.
     // ---------- páginas do menu lateral ----------
 
-    /// Lista de amigos (quem você já assistiu). `only_live` = só quem está ao vivo (atalho na aba
-    /// Assistir; não desenha nada se ninguém estiver). Devolve a sala em que o usuário clicou "Entrar".
-    fn friends_card(&mut self, ui: &mut egui::Ui, only_live: bool) -> Option<String> {
-        let recent = crate::settings::recent();
+    /// Lista de amigos (quem você já assistiu): ao vivo primeiro. Devolve a sala em que o usuário
+    /// clicou "Assistir".
+    fn friends_card(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let mut recent = crate::settings::recent();
         if self.recent_avatars.0.elapsed() > Duration::from_secs(5) {
             self.recent_avatars =
                 (std::time::Instant::now(), recent.iter().filter_map(|r| Some((r.code.clone(), crate::settings::recent_avatar(&r.code)?))).collect());
         }
         // Quem está ao vivo/online e o que está jogando: o servidor avisa na hora (src/notify.rs).
         let rooms = crate::notify::rooms();
-        let mut recent: Vec<_> = recent.into_iter().filter(|r| !only_live || rooms.get(&r.code).is_some_and(|i| i.live)).collect();
-        if only_live && recent.is_empty() {
-            return None;
-        }
-        // Ao vivo primeiro, depois online.
         recent.sort_by_key(|r| rooms.get(&r.code).map_or(2, |i| if i.live { 0 } else if i.online { 1 } else { 2 }));
         let mut connect_to: Option<String> = None;
         let (avatars, recent_av) = (&mut self.avatars, &self.recent_avatars.1);
-        let title = if only_live { crate::tr!("Amigos ao vivo", "Friends live") } else { crate::tr!("Amigos", "Friends") };
-        card(ui, &title, |ui| {
+        let help = crate::tr!(
+            "Quem você já assistiu aparece aqui. Quando alguém desta lista começa a transmitir, aparece um aviso no canto da tela (dá para desligar em Ajustes). Para aparecer na lista dos seus amigos, transmita uma vez para eles.",
+            "People you have watched show up here. When someone on this list starts streaming, a popup shows in the corner of the screen (you can turn it off in Settings). To show up on your friends' lists, stream to them once."
+        );
+        card_help(ui, &crate::tr!("Amigos", "Friends"), &help, |ui| {
             if recent.is_empty() {
-                hint(ui, &crate::tr!(
-                    "Ninguém por aqui ainda. Quando você assistir alguém, a pessoa aparece nesta lista: AO VIVO quando estiver transmitindo e online quando estiver com o GameStream aberto.",
-                    "Nobody here yet. Once you watch someone, they show up in this list: LIVE when streaming and online when they have GameStream open."
-                ));
+                hint(ui, &crate::tr!("Ninguém por aqui ainda. Entre com o código de um amigo.", "Nobody here yet. Join with a friend's code."));
                 return;
             }
-            for r in &recent {
+            for (i, r) in recent.iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
+                let info = rooms.get(&r.code);
+                let live = info.is_some_and(|i| i.live);
                 ui.horizontal(|ui| {
                     let tex = avatars.get(ui.ctx(), &format!("r:{}", r.code), recent_av.get(&r.code));
-                    avatar_circle(ui, tex.as_ref(), &r.name, 36.0);
+                    avatar_circle(ui, tex.as_ref(), &r.name, 38.0);
                     ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(if r.name.is_empty() { crate::room::display(&r.code) } else { r.name.clone() }).font(semibold(15.0)));
-                            match rooms.get(&r.code) {
-                                Some(i) if i.live => pill(ui, crate::i18n::t("AO VIVO"), pal().live),
-                                Some(i) if i.online => {
-                                    dot_label(ui, RichText::new("online").small(), pal().ok).on_hover_text(crate::tr!(
-                                        "Está com o GameStream aberto (não está transmitindo).",
-                                        "Has GameStream open (not streaming)."
-                                    ));
-                                }
-                                Some(_) => {
-                                    ui.label(RichText::new(crate::i18n::t("offline")).small().color(pal().muted));
-                                }
-                                None => {}
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let name = if r.name.is_empty() { crate::room::display(&r.code) } else { r.name.clone() };
+                        ui.label(RichText::new(name).font(semibold(15.0)))
+                            .on_hover_text(format!("{}: {}", crate::i18n::t("Código da sala"), crate::room::display(&r.code)));
+                        // Uma linha só: ao vivo (e o quê), online, ou quando foi a última vez.
+                        match info {
+                            Some(i) if i.live => {
+                                let what = i.activity.as_ref().map_or_else(|| crate::tr!("Ao vivo", "Live"), |a| crate::tr!("Ao vivo  ·  {}", "Live  ·  {}", a.text));
+                                dot_label(ui, RichText::new(what).small(), pal().live);
                             }
-                        });
-                        match rooms.get(&r.code).and_then(|i| i.activity.clone()) {
-                            Some(a) if a.kind == "game" => {
-                                ui.label(RichText::new(format!("\u{E26E} {}", a.text)).small().color(pal().text));
+                            Some(i) if i.online => {
+                                dot_label(ui, RichText::new("Online").small(), pal().ok).on_hover_text(crate::tr!(
+                                    "Está com o GameStream aberto (não está transmitindo).",
+                                    "Has GameStream open (not streaming)."
+                                ));
                             }
-                            Some(a) => {
-                                ui.label(RichText::new(format!("“{}”", a.text)).small().color(pal().text));
+                            _ => {
+                                ui.label(RichText::new(ago(r.last)).small().color(pal().muted));
                             }
-                            None => {}
                         }
-                        ui.label(RichText::new(format!("{}  ·  {}", crate::room::display(&r.code), ago(r.last))).small().color(pal().muted));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !only_live && ui.small_button("\u{E4A6}").on_hover_text(crate::i18n::t("Remover da lista")).clicked() {
-                            crate::settings::remove_recent(&r.code);
+                        // Sem notícia do servidor: deixa tentar entrar assim mesmo.
+                        if live || info.is_none() {
+                            let (fill, text) = if live { (pal().accent, on(pal().accent)) } else { (pal().widget, pal().text) };
+                            if ui
+                                .add(egui::Button::new(RichText::new(crate::tr!("Assistir", "Watch")).font(semibold(14.0)).color(text)).fill(fill))
+                                .on_hover_text(crate::i18n::t("Funciona enquanto a pessoa estiver transmitindo (o código da sala não muda)."))
+                                .clicked()
+                            {
+                                connect_to = Some(r.code.clone());
+                            }
                         }
-                        let live = rooms.get(&r.code).is_some_and(|i| i.live);
-                        let (fill, text) = if live { (pal().accent, on(pal().accent)) } else { (pal().widget, pal().text) };
-                        if ui
-                            .add(egui::Button::new(RichText::new(crate::tr!("\u{E3D0} Assistir", "\u{E3D0} Watch")).strong().color(text)).fill(fill))
-                            .on_hover_text(crate::i18n::t("Funciona enquanto a pessoa estiver transmitindo (o código da sala não muda)."))
-                            .clicked()
-                        {
-                            connect_to = Some(r.code.clone());
-                        }
+                        quiet(ui);
+                        ui.menu_button(RichText::new(icon::DOTS_THREE).size(18.0).color(pal().muted), |ui| {
+                            if ui.button(crate::i18n::t("Remover da lista")).clicked() {
+                                crate::settings::remove_recent(&r.code);
+                                ui.close_menu();
+                            }
+                        });
                     });
                 });
-                ui.add_space(2.0);
-            }
-            if !only_live {
-                hint(ui, crate::i18n::t("Funciona enquanto a pessoa estiver transmitindo (o código da sala não muda)."));
             }
         });
         connect_to
     }
 
-    fn friends_ui(&mut self, ui: &mut egui::Ui) {
-        if let Some(code) = self.friends_card(ui, false) {
-            // Mesmo caminho do link de convite: vai para Assistir e troca de sala se já estiver assistindo.
-            *crate::link::PENDING.lock().unwrap() = Some(code);
-        }
-        card(ui, "", |ui| {
-            hint(ui, &crate::tr!(
-                "Quando alguém desta lista começa a transmitir, aparece um aviso no canto da tela (dá para desligar em Ajustes). Para aparecer na lista dos seus amigos, transmita uma vez para eles.",
-                "When someone on this list starts streaming, a popup shows in the corner of the screen (you can turn it off in Settings). To show up on your friends' lists, stream to them once."
-            ));
-        });
-    }
 
     /// Vídeos gravados e replays salvos (a pasta escolhida em Transmitir).
     fn recordings_ui(&mut self, ui: &mut egui::Ui) {
@@ -2301,17 +2538,23 @@ impl App {
             files.sort_by(|a, b| b.2.cmp(&a.2));
             self.rec_files = (std::time::Instant::now(), files);
         }
-        card(ui, &crate::tr!("Gravações, replays e clipes", "Recordings, replays and clips"), |ui| {
+        let help = crate::tr!(
+            "Gravações, replays e clipes. Ctrl+F10 salva os últimos 30 segundos: o replay quando você transmite, o clipe quando você assiste. Para gravar ou escolher outra pasta, use Transmitir > Ajustes.",
+            "Recordings, replays and clips. Ctrl+F10 saves the last 30 seconds: the replay while you stream, the clip while you watch. To record or pick another folder, use Stream > Settings."
+        );
+        card(ui, "", |ui| {
             // Caminho em linha própria e quebrando (um caminho longo não pode alargar a página).
-            ui.add(egui::Label::new(RichText::new(format!("\u{E24A} {}", dir.display())).small().color(pal().muted)).wrap());
-            if ui.button(crate::tr!("\u{E256} Abrir pasta", "\u{E256} Open folder")).clicked() {
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-            }
-            hint(ui, &crate::tr!(
-                "Ctrl+F10 salva os últimos 30 segundos: o replay quando você transmite, o clipe quando você assiste. Para gravar ou escolher outra pasta, use Transmitir > Ajustes.",
-                "Ctrl+F10 saves the last 30 seconds: the replay while you stream, the clip while you watch. To record or pick another folder, use Stream > Settings."
-            ));
+            tall(ui);
+            ui.horizontal(|ui| {
+                info(ui, &help);
+                quiet(ui);
+                ui.spacing_mut().button_padding.x = 2.0;
+                let path = RichText::new(format!("\u{E256} {}", dir.display())).small().color(pal().muted);
+                if ui.add(egui::Button::new(path).truncate()).on_hover_text(crate::i18n::t("\u{E256} Abrir pasta")).clicked() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                }
+            });
         });
         let files = self.rec_files.1.clone();
         // Miniaturas: carrega as que já existem; as que faltam são geradas em segundo plano.
@@ -2335,13 +2578,15 @@ impl App {
                 hint(ui, &crate::tr!("Nenhum vídeo ainda.", "No videos yet."));
                 return;
             }
-            for (path, size, t) in files.iter().take(200) {
+            for (i, (path, size, t)) in files.iter().take(200).enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
                 let meta = crate::library::meta(path).unwrap_or_default();
                 let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let replay = name.starts_with("Replay");
                 let mut open = false;
-                egui::Frame::none().fill(pal().input).rounding(pal().radius * 0.8).inner_margin(8.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                ui.scope(|ui| {
                     ui.horizontal(|ui| {
                         // Miniatura 16:9 (clique = assistir), com a duração no canto.
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(128.0, 72.0), egui::Sense::click());
@@ -2395,11 +2640,12 @@ impl App {
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("\u{E256}").on_hover_text(crate::tr!("Mostrar na pasta", "Show in folder")).clicked() {
+                            quiet(ui);
+                            if icon_button(ui, "\u{E256}", &crate::tr!("Mostrar na pasta", "Show in folder")).clicked() {
                                 use std::os::windows::process::CommandExt;
                                 let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
                             }
-                            if ui.button(crate::tr!("\u{E3D0} Assistir", "\u{E3D0} Play")).clicked() {
+                            if icon_button(ui, icon::PLAY, &crate::tr!("Assistir", "Play")).clicked() {
                                 open = true;
                             }
                         });
@@ -2531,10 +2777,10 @@ impl App {
 
     fn action_bar(&mut self, ui: &mut egui::Ui) {
         match self.tab {
-            Tab::Friends | Tab::Recordings | Tab::Settings => {}
+            Tab::Recordings | Tab::Settings => {}
             Tab::Host => {
                 if self.host_running() {
-                    if big_button(ui, crate::i18n::t("\u{E46E}   Parar transmissão"), pal().live).clicked() {
+                    if leave_button(ui, crate::i18n::t("\u{E46E}   Parar transmissão")).clicked() {
                         if let Some(t) = &mut self.host_task {
                             t.stop();
                         }
@@ -2546,20 +2792,16 @@ impl App {
             Tab::View => {
                 if self.view_running() {
                     let connected = state::VIEW.lock().unwrap().phase == ViewPhase::Connected;
-                    let (label, color) =
-                        if connected { (crate::i18n::t("\u{E42A}   Desconectar"), pal().live) } else { (crate::i18n::t("Cancelar"), pal().widget_hover) };
-                    if big_button(ui, label, color).clicked() {
+                    let label = if connected { crate::tr!("Sair da sala", "Leave room") } else { crate::i18n::t("Cancelar").to_string() };
+                    if leave_button(ui, &label).clicked() {
                         if let Some(t) = &mut self.view_task {
                             t.stop();
                         }
-                    }
-                } else {
-                    let enabled = !self.invite.trim().is_empty();
-                    ui.add_enabled_ui(enabled, |ui| {
-                        if big_button(ui, crate::i18n::t("\u{E3D0}   Conectar"), pal().accent).clicked() {
-                            self.start_view();
+                        if connected {
+                            // Para voltar, a sala já está na lista de amigos.
+                            self.invite.clear();
                         }
-                    });
+                    }
                 }
             }
         }
@@ -2654,7 +2896,8 @@ impl App {
             });
         }
         let devices = self.cam_devices.lock().unwrap().clone().unwrap_or_default();
-        card(ui, crate::i18n::t("\u{E9B2} Câmera"), |ui| {
+        card_help(ui, crate::i18n::t("\u{E9B2} Câmera"), crate::i18n::t("As câmeras aparecem em janelinhas no canto da tela: arraste para mover (elas se encaixam sem ficar uma por cima da outra) e use a roda do mouse para mudar o tamanho. Botão direito: \"Desativar vídeo\" esconde a câmera daquela pessoa só para você. Cada câmera usa ~0,35 Mbps. Desligada por padrão."), |ui| {
+            tall(ui);
             if cam_on {
                 ui.horizontal(|ui| {
                     dot_label(ui, RichText::new(crate::i18n::t("Sua câmera está ligada")).strong(), pal().live);
@@ -2668,13 +2911,13 @@ impl App {
                 let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 6.0);
                 ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add(egui::Button::new(RichText::new(crate::i18n::t("\u{E9B2} Ligar minha câmera")).strong().color(on(pal().accent))).fill(pal().accent))
+                        .button(crate::i18n::t("\u{E9B2} Ligar minha câmera"))
                         .clicked()
                     {
                         let dev = Some(self.cam_sel.clone());
                         if hosting { host::set_camera(dev) } else { viewer::set_camera(dev) }
                     }
-                    if ui.small_button("\u{E094}").on_hover_text(crate::i18n::t("Procurar câmeras de novo")).clicked() {
+                    if ui.button("\u{E094}").on_hover_text(crate::i18n::t("Procurar câmeras de novo")).clicked() {
                         *self.cam_devices.lock().unwrap() = None;
                     }
                     let label = if self.cam_sel.is_empty() { crate::i18n::t("Câmera padrão").to_string() } else { self.cam_sel.clone() };
@@ -2708,7 +2951,6 @@ impl App {
                     });
                 }
             }
-            hint(ui, crate::i18n::t("As câmeras aparecem em janelinhas no canto da tela: arraste para mover (elas se encaixam sem ficar uma por cima da outra) e use a roda do mouse para mudar o tamanho. Botão direito: \"Desativar vídeo\" esconde a câmera daquela pessoa só para você. Cada câmera usa ~0,35 Mbps. Desligada por padrão."));
         });
     }
 
@@ -2726,7 +2968,6 @@ impl App {
             "tab": match self.tab {
                 Tab::Host => "host",
                 Tab::View => "view",
-                Tab::Friends => "friends",
                 Tab::Recordings => "recordings",
                 Tab::Settings => "settings",
             },
@@ -2765,8 +3006,8 @@ impl App {
         let b = |k: &str, d: bool| p[k].as_bool().unwrap_or(d);
         let n = |k: &str, d: u32| p[k].as_u64().map(|v| v as u32).unwrap_or(d);
         self.tab = match p["tab"].as_str() {
-            Some("view") => Tab::View,
-            Some("friends") => Tab::Friends,
+            // ("friends": versões antigas tinham uma página só de amigos, hoje em Assistir.)
+            Some("view" | "friends") => Tab::View,
             Some("recordings") => Tab::Recordings,
             Some("settings") => Tab::Settings,
             _ => Tab::Host,
@@ -2894,7 +3135,7 @@ impl App {
                     UpdateState::Downloading(tag, p) => {
                         ui.label(RichText::new(crate::tr!("Atualizando para {tag}...", "Updating to {tag}...")).size(16.0));
                         ui.add_space(8.0);
-                        ui.add(egui::ProgressBar::new(*p).desired_width(320.0).show_percentage());
+                        ui.add(egui::ProgressBar::new(*p).fill(pal().accent).desired_width(320.0).show_percentage());
                         ui.add_space(6.0);
                         hint(ui, crate::i18n::t("O GameStream reabre sozinho em seguida."));
                     }
@@ -2958,7 +3199,7 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.nick_edit)
                             .char_limit(24)
-                            .hint_text(crate::settings::nick())
+                            .hint_text(faded(&crate::settings::nick()))
                             .desired_width(300.0),
                     );
                     ui.label(RichText::new(format!("{}/24", self.nick_edit.chars().count())).small().color(pal().muted));
@@ -3024,6 +3265,16 @@ impl eframe::App for App {
                 panic!("Error in Queue::submit: Validation Error\n\nCaused by:\n  Parent device is lost (teste)");
             }
         }
+        // Testes automatizados: abre numa linha/aba ("linha,aba da transmissão,aba de assistir"), sem cliques.
+        static TEST_OPEN: std::sync::Once = std::sync::Once::new();
+        TEST_OPEN.call_once(|| {
+            if let Ok(v) = std::env::var("GAMESTREAM_TEST_OPEN") {
+                let mut n = v.split(',').map(|s| s.trim().parse::<u8>().ok());
+                self.host_row = n.next().flatten();
+                self.host_sub = n.next().flatten().unwrap_or(0);
+                self.view_sub = n.next().flatten().unwrap_or(0);
+            }
+        });
         // Testes automatizados: começa a transmitir sozinho (com as opções salvas), sem cliques.
         static TEST_AUTOSTART: std::sync::Once = std::sync::Once::new();
         if std::env::var("GAMESTREAM_TEST_AUTOSTART").as_deref() == Ok("host") {
@@ -3094,19 +3345,49 @@ impl eframe::App for App {
 
         let host_live = self.host_running();
         let view_live = self.view_running();
+        // Menu lateral: Transmitir, Assistir, Gravações e, embaixo, Ajustes.
+        let live_friends = crate::notify::rooms().values().filter(|i| i.live).count();
+        egui::SidePanel::left("nav")
+            .exact_width(60.0)
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(egui::Frame::none().fill(pal().bg).inner_margin(egui::Margin::symmetric(0.0, 10.0)))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let items = [
+                    (Tab::Host, "\u{E0F2}", crate::tr!("Transmitir", "Stream"), 0),
+                    (Tab::View, "\u{E58C}", crate::tr!("Assistir", "Watch"), if view_live { 0 } else { live_friends }),
+                    (Tab::Recordings, "\u{E792}", crate::tr!("Gravações", "Videos"), 0),
+                ];
+                for (t, icon, label, badge) in items {
+                    if nav_item(ui, icon, &label, self.tab == t, badge).clicked() {
+                        self.tab = t;
+                    }
+                }
+                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    if nav_item(ui, "\u{E270}", &crate::tr!("Ajustes", "Settings"), self.tab == Tab::Settings, 0).clicked() {
+                        self.tab = Tab::Settings;
+                    }
+                });
+            });
+
         egui::TopBottomPanel::top("top")
-            .frame(egui::Frame::none().fill(pal().header).inner_margin(egui::Margin::symmetric(16.0, 10.0)))
+            .show_separator_line(false)
+            .frame(egui::Frame::none().fill(pal().bg).inner_margin(egui::Margin { left: 18.0, right: 18.0, top: 12.0, bottom: 8.0 }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("\u{E0F2}").size(22.0).color(pal().accent));
-                    ui.label(RichText::new("GameStream").font(semibold(18.0)).color(pal().text));
+                    let page = match self.tab {
+                        Tab::Host => crate::tr!("Transmitir", "Stream"),
+                        Tab::View => crate::tr!("Assistir", "Watch"),
+                        Tab::Recordings => crate::tr!("Gravações", "Videos"),
+                        Tab::Settings => crate::tr!("Ajustes", "Settings"),
+                    };
+                    ui.label(RichText::new(page).font(semibold(20.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.toggle_value(&mut self.show_log, RichText::new("\u{EAE8}").size(17.0))
-                            .on_hover_text(crate::tr!("Detalhes técnicos (log)", "Technical details (log)"));
                         let nick = crate::settings::nick();
                         let tex = self.avatars.get(ui.ctx(), "me", self.my_avatar.as_ref());
                         let r = ui
-                            .add(egui::Button::new(RichText::new(&nick).strong()).frame(false))
+                            .add(egui::Button::new(RichText::new(&nick).color(pal().muted)).frame(false))
                             .on_hover_text(crate::i18n::t("Seu perfil: nome e foto que aparecem para os outros"));
                         let a = avatar_circle(ui, tex.as_ref(), &nick, 26.0);
                         if r.clicked() || a.interact(egui::Sense::click()).clicked() {
@@ -3135,56 +3416,22 @@ impl eframe::App for App {
                             crate::updater::UpdateState::Downloading(tag, p) => {
                                 ui.label(RichText::new(crate::tr!("Baixando {tag}... {:.0}%", "Downloading {tag}... {:.0}%", p * 100.0)).small().color(pal().muted));
                             }
-                            // A versão só aparece se couber (numa janela estreita ela cobriria as
-                            // abas); ela também fica em Ajustes.
-                            crate::updater::UpdateState::Error(e) if ui.available_width() > 80.0 => {
-                                ui.label(RichText::new(format!("v{}", crate::updater::VERSION)).small().color(pal().muted))
-                                    .on_hover_text(crate::tr!("Não foi possível verificar atualizações: {e}", "Could not check for updates: {e}"));
-                            }
-                            _ if ui.available_width() > 80.0 => {
-                                ui.label(RichText::new(format!("v{}", crate::updater::VERSION)).small().color(pal().muted));
-                            }
+                            // (A versão fica em Ajustes > Sobre.)
                             _ => {}
                         }
+                        // Transmitindo ou assistindo, mas em outra página: um lembrete (na própria página
+                        // o estado já aparece no cabeçalho).
                         if ui.available_width() < 130.0 {
-                            // Sem espaço (janela estreita): o status já aparece dentro de cada aba.
-                        } else if host_live {
+                        } else if host_live && self.tab != Tab::Host {
                             pill(ui, crate::i18n::t("AO VIVO"), pal().live);
-                        } else if view_live {
+                        } else if view_live && self.tab != Tab::View {
                             if state::VIEW.lock().unwrap().phase == ViewPhase::Connected {
-                                pill(ui, crate::i18n::t("CONECTADO"), pal().ok);
+                                pill(ui, crate::tr!("ASSISTINDO", "WATCHING").as_str(), pal().ok);
                             } else {
                                 pill(ui, crate::i18n::t("CONECTANDO"), warn_color());
                             }
                         }
                     });
-                });
-            });
-
-        // Menu lateral: Transmitir, Assistir, Amigos, Gravações e, embaixo, Ajustes.
-        let live_friends = crate::notify::rooms().values().filter(|i| i.live).count();
-        egui::SidePanel::left("nav")
-            .exact_width(86.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::none().fill(pal().header).inner_margin(egui::Margin::symmetric(0.0, 10.0)))
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let items = [
-                    (Tab::Host, "\u{E0F2}", crate::tr!("Transmitir", "Stream"), 0),
-                    (Tab::View, "\u{E58C}", crate::tr!("Assistir", "Watch"), 0),
-                    (Tab::Friends, "\u{E4D6}", crate::tr!("Amigos", "Friends"), live_friends),
-                    (Tab::Recordings, "\u{E792}", crate::tr!("Gravações", "Videos"), 0),
-                ];
-                for (t, icon, label, badge) in items {
-                    if nav_item(ui, icon, &label, self.tab == t, badge).clicked() {
-                        self.tab = t;
-                    }
-                }
-                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    if nav_item(ui, "\u{E270}", &crate::tr!("Ajustes", "Settings"), self.tab == Tab::Settings, 0).clicked() {
-                        self.tab = Tab::Settings;
-                    }
                 });
             });
 
@@ -3206,19 +3453,18 @@ impl eframe::App for App {
             });
         }
 
-        if matches!(self.tab, Tab::Host | Tab::View) {
+        if self.tab == Tab::Host || (self.tab == Tab::View && self.view_running()) {
             egui::TopBottomPanel::bottom("actions")
                 .frame(egui::Frame::none().fill(pal().bg).inner_margin(egui::Margin::symmetric(16.0, 12.0)))
                 .show(ctx, |ui| self.action_bar(ui));
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(pal().bg).inner_margin(16.0))
+            .frame(egui::Frame::none().fill(pal().bg).inner_margin(egui::Margin { left: 18.0, right: 18.0, top: 8.0, bottom: 8.0 }))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
                     Tab::Host => self.host_ui(ui),
                     Tab::View => self.view_ui(ui),
-                    Tab::Friends => self.friends_ui(ui),
                     Tab::Recordings => self.recordings_ui(ui),
                     Tab::Settings => self.settings_ui(ui),
                 });

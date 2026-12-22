@@ -49,12 +49,12 @@ pub enum AudioSel {
 impl AudioSel {
     pub fn label(&self) -> String {
         match self {
-            AudioSel::GameWindow => crate::i18n::t("🎮 Aplicativo transmitido (somente o áudio da janela)").into(),
+            AudioSel::GameWindow => crate::i18n::t("Aplicativo transmitido (somente o áudio da janela)").into(),
             AudioSel::AllExceptDiscord => crate::i18n::t("Áudio do sistema, exceto Discord").into(),
             AudioSel::App { name, .. } => crate::tr!("Aplicativo: {name}", "Application: {name}"),
-            AudioSel::DefaultOutput => crate::i18n::t("🔊 Áudio do sistema (inclui Discord)").into(),
-            AudioSel::Output(n) => crate::tr!("🔊 Saída: {n}", "🔊 Output: {n}"),
-            AudioSel::Input(n) => crate::tr!("🎤 Entrada: {n}", "🎤 Input: {n}"),
+            AudioSel::DefaultOutput => crate::i18n::t("Áudio do sistema (inclui Discord)").into(),
+            AudioSel::Output(n) => crate::tr!("Saída: {n}", "Output: {n}"),
+            AudioSel::Input(n) => crate::tr!("Entrada: {n}", "Input: {n}"),
         }
     }
 }

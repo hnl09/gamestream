@@ -2,15 +2,18 @@ GAMESTREAM - GUIA DE USO
 ========================
 
 O GameStream transmite vídeo e áudio com baixa latência entre computadores
-Windows. Abra o gamestream.exe; o menu à esquerda tem Transmitir, Assistir,
-Amigos, Gravações e, embaixo, Ajustes (idioma, avisos, iniciar com o Windows
+Windows. Abra o gamestream.exe; o menu à esquerda (passe o mouse para ver os
+nomes) tem Transmitir, Assistir (com os seus amigos), Gravações e, embaixo, Ajustes (idioma, avisos, iniciar com o Windows
 e o tema visual: Grafite, Dracula, Tokyo Night, Catppuccin, Gruvbox, Nord,
 Rosé Pine ou Claro).
 
 ------------------------------------------------------------
 TRANSMITIR
 ------------------------------------------------------------
-  1. Fonte de vídeo
+  Cada opção é uma linha (Tela, Som, Qualidade, Acesso, Título): clique para
+  abrir. As explicações aparecem ao passar o mouse.
+
+  1. Tela
        - Monitor: transmite um monitor completo.
        - Janela específica: transmite apenas a janela selecionada. A captura é
          feita diretamente pelo Windows; a janela pode ser movida,
@@ -24,7 +27,7 @@ TRANSMITIR
          mesma imagem recebida pelos espectadores. Fechou no X, fica fechada
          (inclusive nas próximas transmissões) até você pedir de novo.
 
-  2. Fonte de áudio
+  2. Som
        - Aplicativo transmitido (padrão no modo janela): somente o áudio da
          janela selecionada. Discord, navegador e notificações não são
          incluídos.
@@ -77,7 +80,8 @@ ASSISTIR
 ------------------------------------------------------------
   1. Digite o código da sala (ou cole o convite GS-...), informe a senha e
      selecione a saída de áudio.
-  2. Clique em "Conectar". O vídeo é exibido em uma janela própria.
+  2. Clique em "Entrar" (ou em "Assistir", ao lado do amigo que está ao
+     vivo). O vídeo é exibido em uma janela própria.
   3. Controles na janela de vídeo:
        - Mover o mouse: exibe o painel no canto inferior direito (silenciar,
          volume, zoom e tela cheia).
@@ -101,7 +105,7 @@ ASSISTIR
   5. Clipe: Ctrl+F10 (ou o botão "Clipe" no painel do vídeo) salva em MP4 os
      últimos 30 segundos do que você está assistindo, com som. O vídeo vai
      para Gravações. Na primeira vez, baixa o FFmpeg (~90 MB) se precisar.
-     Para desligar: Assistir > Ajustes > "Guardar os últimos 30 segundos".
+     Para desligar: Assistir > "⋯" > Ajustes > "Guardar os últimos 30 segundos".
   6. Câmera (opcional): no card "📷 Câmera", escolha a câmera e clique em
      "Ligar minha câmera". As câmeras de todos aparecem em janelinhas no
      canto da tela. Arraste para mover (elas se encaixam sem ficar uma por
@@ -123,17 +127,18 @@ ASSISTIR
   9. Fechar a janela deixa o GameStream na bandeja (perto do relógio); para
      sair, clique com o botão direito no ícone e em "Sair". O GameStream
      inicia com o Windows, só na bandeja (dá para desligar em Ajustes).
-     Quando alguém das suas "Salas recentes" começa a transmitir, você é
+     Quando alguém da sua lista de amigos começa a transmitir, você é
      avisado na hora por um aviso do GameStream no canto da tela ("Fulano
      está jogando League of Legends", ou o título que a pessoa escreveu),
      mesmo com as notificações do Windows desligadas. Clique para assistir.
      Também dá para desligar em Ajustes. Transmitindo, o botão "Chamar
      amigos" avisa de novo quem já te assistiu (no máximo a cada 4 min).
-     Em "Salas recentes", "● online" mostra quem está com o GameStream aberto.
+     Na lista de amigos, "● Online" mostra quem está com o GameStream aberto.
   10. Se a conexão cair, o aplicativo reconecta sozinho (até 3 minutos) na
-     mesma janela de vídeo. As salas em que você entrou ficam em "Salas
-     recentes" para entrar de novo com um clique.
-     "Áudio recebido" (na aba Assistir) mostra se o som está chegando. Se
+     mesma janela de vídeo. As salas em que você entrou ficam na
+     lista de amigos para entrar de novo com um clique.
+     "Áudio recebido" (em Assistir > "⋯" > Conexão) mostra se o som
+     está chegando. Se
      houver nível mas nada for ouvido, confira a "Saída de áudio" escolhida
      antes de conectar e o volume no painel do vídeo.
      Observação: na captura de janela, o FPS diminui quando o conteúdo da

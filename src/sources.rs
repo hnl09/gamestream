@@ -145,6 +145,50 @@ pub fn monitors() -> Vec<MonitorInfo> {
     out
 }
 
+/// Foto reduzida do monitor (RGBA, até `max_w` de largura) para a miniatura da tela Transmitir.
+pub fn monitor_thumb(m: &MonitorInfo, max_w: i32) -> Option<([usize; 2], Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::*;
+    if m.w <= 0 || m.h <= 0 {
+        return None;
+    }
+    let w = max_w.min(m.w);
+    let h = (m.h as i64 * w as i64 / m.w as i64).max(1) as i32;
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp);
+        SetStretchBltMode(mem, HALFTONE);
+        let ok = StretchBlt(mem, 0, 0, w, h, screen, m.x, m.y, m.w, m.h, SRCCOPY).as_bool();
+        SelectObject(mem, old);
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // de cima para baixo
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lines = GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        if !ok || lines != h {
+            return None;
+        }
+    }
+    for p in px.chunks_exact_mut(4) {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    Some(([w as usize, h as usize], px))
+}
+
 unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
     let v = &mut *(lp.0 as *mut Vec<WindowInfo>);
     if !IsWindowVisible(hwnd).as_bool() {

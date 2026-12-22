@@ -52,14 +52,14 @@ Vídeo HEVC acelerado pela placa de vídeo, conexão direta e criptografada entr
 - **Chamar amigos**: transmitindo, o botão "📣 Chamar amigos" mostra "Fulano está te chamando" para quem já te assistiu e está com o GameStream aberto (no máximo a cada 4 minutos).
 - **Economia de GPU**: sem ninguém assistindo (e sem a pré-visualização aberta), a codificação pausa sozinha e volta quando alguém entra.
 - **Reconexão automática**: se a conexão cair, o espectador volta sozinho em alguns segundos, na mesma janela de vídeo e sem passar de novo pela sala de espera.
-- **Salas recentes**: as salas em que você entrou ficam na aba Assistir, com a foto de quem transmite, o selo **AO VIVO** (e o jogo) quando a pessoa está transmitindo e **● online** quando ela está com o GameStream aberto; entre com um clique.
+- **Amigos**: quem você já assistiu fica na lista de Assistir, com a foto de quem transmite, o selo **AO VIVO** (e o jogo) quando a pessoa está transmitindo e **● online** quando ela está com o GameStream aberto; entre com um clique.
 - **Lembra as suas escolhas**: fonte, áudio, qualidade e demais opções voltam como você deixou (a senha nunca é salva).
 - **Painel por espectador**: ping, perda de pacotes e taxa de cada espectador.
 - **Pré-visualização local** da transmissão, sem áudio.
 - **Atualização automática, como no Discord**: ao abrir, o aplicativo instala a versão nova (conferida por SHA-256) e reabre sozinho. Com o app aberto, só atualiza se não houver transmissão nem conexão ativa. Ao conectar, transmissor e espectador trocam a versão e o app avisa quando um dos lados está desatualizado.
 - **Português e inglês**, com oito temas visuais: Grafite (padrão), Dracula, Tokyo Night, Catppuccin, Gruvbox, Nord, Rosé Pine e um tema claro (Latte), escolhidos em Ajustes com uma miniatura de cada.
-- **Menu lateral**: Transmitir, Assistir, Amigos (quem você já assistiu, com AO VIVO/online e o jogo), Gravações (seus vídeos e replays com miniatura, duração e o que estava sendo transmitido: o jogo, a janela ou o monitor) e Ajustes.
-- **Tela ao vivo sem rolar**: transmitindo ou assistindo, o essencial fica num cabeçalho fixo (status, números, botões rápidos, código da sala, volume e tela cheia, avisos que pedem ação) e o resto em abas: Espectadores, Chat (com selo de não lidas), Convite e Ajustes para quem transmite; Chat, Sala, Ajustes e Conexão para quem assiste. As opções técnicas (encoder, UPnP, teste de conexão, guia de bitrate) ficam recolhidas em "Avançado".
+- **Menu lateral** só com ícones (o nome aparece ao passar o mouse): Transmitir, Assistir (com a lista de amigos: quem você já assistiu, ao vivo/online e o jogo), Gravações (seus vídeos e replays com miniatura, duração e o que estava sendo transmitido: o jogo, a janela ou o monitor) e Ajustes.
+- **Telas enxutas**: a cor do tema só aparece no botão principal e no item ativo do menu, e as explicações aparecem ao passar o mouse. Em Transmitir, cada opção é uma linha (Tela, Som, Qualidade, Acesso, Título) que mostra o que está escolhido e abre com um clique; as opções técnicas (encoder, UPnP, teste de conexão, guia de bitrate) ficam em "Avançado". Ao vivo, um cabeçalho com o essencial e abas: Espectadores, Chat (com selo de não lidas), Convite e Ajustes para quem transmite; Chat e Sala para quem assiste, com Ajustes e Conexão no menu "⋯".
 
 <table>
   <tr>
@@ -93,7 +93,7 @@ Sem encoder HEVC por hardware, o transmissor usa codificação por CPU, com dese
 
 ### Transmitir
 
-1. Na aba **Transmitir**, escolha a fonte de vídeo (**Monitor** ou **Janela específica**) e a fonte de áudio.
+1. Em **Transmitir**, escolha a **Tela** (monitor ou janela específica) e o **Som**.
 2. Defina a qualidade (**Automático** é o recomendado) e uma **senha**.
 3. Clique em **Iniciar transmissão**. Na primeira vez, o encoder de vídeo (FFmpeg, ~90 MB) é baixado automaticamente.
 4. Envie aos espectadores o **código da sala** (ex.: `KX7-92B`) ou o link (**🔗 Copiar link**) e informe a senha por um canal separado. O convite completo (`GS-...`) só é necessário se o servidor de salas estiver fora do ar; nesse caso o botão **Copiar convite** aparece sozinho (e ele também fica em *Endereços de conexão*).
@@ -102,7 +102,7 @@ Sem encoder HEVC por hardware, o transmissor usa codificação por CPU, com dese
 ### Assistir
 
 1. Na aba **Assistir**, digite o código da sala ou cole o convite e informe a senha.
-2. Clique em **Conectar**. O vídeo é exibido em uma janela própria.
+2. Clique em **Entrar**. O vídeo é exibido em uma janela própria.
 
 | Na janela de vídeo | Ação |
 |---|---|
@@ -183,7 +183,7 @@ Alguns jogos em tela cheia exclusiva (às vezes junto com overlays como o RivaTu
 <details>
 <summary><b>Os espectadores não ouvem o áudio</b></summary>
 
-Em **Fonte de áudio**, selecione outra opção (por exemplo, o dispositivo de saída em que o jogo está tocando). Para testar a captura sem iniciar uma transmissão, execute `gamestream audio-test` no terminal.
+Em **Som**, selecione outra opção (por exemplo, o dispositivo de saída em que o jogo está tocando). Para testar a captura sem iniciar uma transmissão, execute `gamestream audio-test` no terminal.
 </details>
 
 <details>
