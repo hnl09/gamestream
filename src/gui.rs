@@ -596,19 +596,6 @@ fn row_body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.painter().hline(x, ui.cursor().top(), Stroke::new(1.0_f32, pal().border));
 }
 
-/// Botão discreto para parar a transmissão: só o texto em vermelho, com uma borda fina.
-fn leave_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.vertical_centered(|ui| {
-        ui.add(
-            egui::Button::new(RichText::new(text).font(semibold(14.0)).color(pal().live))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0_f32, pal().border))
-                .min_size(egui::vec2(190.0, 36.0)),
-        )
-    })
-    .inner
-}
-
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).small().color(pal().muted));
 }
@@ -2783,7 +2770,7 @@ impl App {
             Tab::Recordings | Tab::Settings => {}
             Tab::Host => {
                 if self.host_running() {
-                    if leave_button(ui, crate::i18n::t("\u{E46E}   Parar transmissão")).clicked() {
+                    if big_button(ui, crate::i18n::t("\u{E46E}   Parar transmissão"), pal().live).clicked() {
                         if let Some(t) = &mut self.host_task {
                             t.stop();
                         }

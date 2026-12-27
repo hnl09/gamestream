@@ -20,6 +20,7 @@ use tokio::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SW_SHOWNOACTIVATE: u16 = 4;
 
 /// Teste sem câmera física: GAMESTREAM_CAM_TEST=1 usa uma imagem gerada.
 fn test_source() -> bool {
@@ -230,7 +231,11 @@ impl CamWindow {
             args.insert(last + i, e);
         }
         let mpv = crate::viewer::find_mpv(None);
-        let child = Command::new(&mpv)
+        let mut cmd = Command::new(&mpv);
+        // Abre sem tomar o foco: a câmera de um amigo não pode tirar ninguém do jogo. Tem de ser pelo
+        // Windows (STARTUPINFO); o "--focus-on=never" do mpv não impede isso.
+        std::os::windows::process::CommandExt::show_window(cmd.as_std_mut(), SW_SHOWNOACTIVATE);
+        let child = cmd
             .args(args)
             .stdin(Stdio::piped())
             .kill_on_drop(true)
