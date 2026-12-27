@@ -596,7 +596,7 @@ fn row_body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.painter().hline(x, ui.cursor().top(), Stroke::new(1.0_f32, pal().border));
 }
 
-/// Botão discreto para sair ou parar: só o texto em vermelho, com uma borda fina.
+/// Botão discreto para parar a transmissão: só o texto em vermelho, com uma borda fina.
 fn leave_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.vertical_centered(|ui| {
         ui.add(
@@ -884,6 +884,8 @@ struct App {
     host_sub: u8,
     /// Linha de opção aberta em Transmitir (uma por vez).
     host_row: Option<u8>,
+    /// Entrou numa sala com a conexão atual (para limpar o código ao sair).
+    was_in_room: bool,
     /// Miniatura do monitor escolhido: a foto pedida em segundo plano e a textura (por HMONITOR).
     mon_thumb: Arc<std::sync::Mutex<MonitorShot>>,
     mon_tex: Option<(isize, egui::TextureHandle)>,
@@ -1024,6 +1026,7 @@ impl App {
             thumbs_checked: std::time::Instant::now() - Duration::from_secs(60),
             host_sub: 0,
             host_row: None,
+            was_in_room: false,
             mon_thumb: Default::default(),
             mon_tex: None,
             view_sub: 0,
@@ -2792,14 +2795,15 @@ impl App {
             Tab::View => {
                 if self.view_running() {
                     let connected = state::VIEW.lock().unwrap().phase == ViewPhase::Connected;
-                    let label = if connected { crate::tr!("Sair da sala", "Leave room") } else { crate::i18n::t("Cancelar").to_string() };
-                    if leave_button(ui, &label).clicked() {
+                    // Sair da sala: grande e todo vermelho (o discreto passava despercebido).
+                    let (label, color) = if connected {
+                        (crate::tr!("\u{E42A}   Sair da sala", "\u{E42A}   Leave room"), pal().live)
+                    } else {
+                        (crate::i18n::t("Cancelar").to_string(), pal().widget_hover)
+                    };
+                    if big_button(ui, &label, color).clicked() {
                         if let Some(t) = &mut self.view_task {
                             t.stop();
-                        }
-                        if connected {
-                            // Para voltar, a sala já está na lista de amigos.
-                            self.invite.clear();
                         }
                     }
                 }
@@ -3327,6 +3331,14 @@ impl eframe::App for App {
                 t.stop();
             }
             self.join_after_stop = Some(code);
+        }
+        // Saiu da sala (pelo botão ou fechando a janela do vídeo): limpa o código; para voltar, a sala já
+        // está na lista de amigos.
+        let phase = state::VIEW.lock().unwrap().phase;
+        if self.view_running() {
+            self.was_in_room |= phase == ViewPhase::Connected;
+        } else if std::mem::take(&mut self.was_in_room) && phase == ViewPhase::Idle && crate::room::parse_code(&self.invite).is_some() {
+            self.invite.clear();
         }
         if !self.view_running() {
             if let Some(code) = self.join_after_stop.take() {

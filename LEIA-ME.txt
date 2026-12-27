@@ -81,7 +81,8 @@ ASSISTIR
   1. Digite o código da sala (ou cole o convite GS-...), informe a senha e
      selecione a saída de áudio.
   2. Clique em "Entrar" (ou em "Assistir", ao lado do amigo que está ao
-     vivo). O vídeo é exibido em uma janela própria.
+     vivo). O vídeo é exibido em uma janela própria;
+     feche essa janela (ou clique em "Sair da sala") para sair.
   3. Controles na janela de vídeo:
        - Mover o mouse: exibe o painel no canto inferior direito (silenciar,
          volume, zoom e tela cheia).

@@ -102,7 +102,7 @@ Sem encoder HEVC por hardware, o transmissor usa codificação por CPU, com dese
 ### Assistir
 
 1. Na aba **Assistir**, digite o código da sala ou cole o convite e informe a senha.
-2. Clique em **Entrar**. O vídeo é exibido em uma janela própria.
+2. Clique em **Entrar**. O vídeo é exibido em uma janela própria; feche essa janela (ou clique em **Sair da sala**) para sair.
 
 | Na janela de vídeo | Ação |
 |---|---|

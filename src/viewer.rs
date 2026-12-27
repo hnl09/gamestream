@@ -465,7 +465,22 @@ async fn run_inner(o: ViewOpts) -> Result<()> {
     let host_name = || state::view(|v| if v.host_name.is_empty() { v.peer.clone() } else { v.host_name.clone() });
     loop {
         let osd = player.as_ref().map(|p| p.osd_tx.clone());
-        let joined = connect(&o, token.as_deref(), lost_since.is_some(), osd.as_ref()).await;
+        // Fechou a janela do vídeo enquanto o app reconectava: sai da sala na hora.
+        let joining = connect(&o, token.as_deref(), lost_since.is_some(), osd.as_ref());
+        let joined = match player.as_mut() {
+            Some(p) => tokio::select! {
+                r = joining => r,
+                st = p.child.wait() => {
+                    if closed_by_user(&st) {
+                        log(crate::i18n::t("Janela de vídeo fechada."));
+                        return Ok(());
+                    }
+                    player = None; // o player caiu: reconecta e abre outro
+                    continue;
+                }
+            },
+            None => joining.await,
+        };
         let j = match joined {
             Ok(j) => j,
             Err(e) if lost_since.is_none() || is_fatal(&e) => return Err(e),
@@ -511,7 +526,13 @@ async fn run_inner(o: ViewOpts) -> Result<()> {
                     Some(p) => {
                         tokio::select! {
                             _ = tokio::time::sleep(wait) => {}
-                            _ = p.child.wait() => { log(crate::i18n::t("Janela de vídeo fechada.")); return Ok(()); }
+                            st = p.child.wait() => {
+                                if closed_by_user(&st) {
+                                    log(crate::i18n::t("Janela de vídeo fechada."));
+                                    return Ok(());
+                                }
+                                player = None;
+                            }
                         }
                     }
                     None => tokio::time::sleep(wait).await,
@@ -780,8 +801,13 @@ async fn session(
         v.text = crate::i18n::t("Conectado").into();
         v.has_control = false;
     });
-    if player.as_mut().is_some_and(|p| p.child.try_wait().ok().flatten().is_some()) {
-        *player = None; // a janela foi fechada durante a reconexão
+    if let Some(st) = player.as_mut().and_then(|p| p.child.try_wait().transpose()) {
+        if closed_by_user(&st) {
+            log(crate::i18n::t("Janela de vídeo fechada."));
+            conn.close(0u32.into(), b"desconectado");
+            return End::Closed;
+        }
+        *player = None; // o player caiu durante a reconexão: abre outro
     }
     if player.is_none() {
         match start_player(o, &via) {
@@ -791,10 +817,26 @@ async fn session(
     }
     let p = player.as_mut().unwrap();
     let _ = p.osd_tx.send(osd_status_cmd(""));
-    let end = run_session(&conn, first, ctl, room_code, p, out_rx, token, o).await;
+    let mut end = run_session(&conn, first, ctl, room_code, p, out_rx, token, o).await;
+    // Fechar a janela do vídeo (X, Alt+F4) também derruba o envio do vídeo para ela, e esse erro pode
+    // chegar antes do aviso de que o player terminou: não é queda de conexão, é a pessoa saindo.
+    if matches!(end, End::Lost(_)) && conn.close_reason().is_none() {
+        if let Ok(st) = tokio::time::timeout(Duration::from_secs(2), p.child.wait()).await {
+            if closed_by_user(&st) {
+                log(crate::i18n::t("Janela de vídeo fechada."));
+                end = End::Closed;
+            }
+        }
+    }
     conn.close(0u32.into(), b"desconectado");
     let _ = tokio::time::timeout(Duration::from_secs(1), ep.wait_idle()).await;
     end
+}
+
+/// O player terminou porque a pessoa fechou a janela (e não porque ele travou: nesse caso o Windows
+/// devolve um código de exceção, negativo, e a janela deve voltar sozinha).
+fn closed_by_user(st: &std::io::Result<std::process::ExitStatus>) -> bool {
+    st.as_ref().ok().and_then(|s| s.code()).is_some_and(|c| c >= 0)
 }
 
 /// Evento do canal de controle (lido numa tarefa separada).
@@ -903,7 +945,13 @@ async fn run_session(
                         Err(e) => break End::Lost(e.into()),
                     }
                 }
-                _ = p.child.wait() => { log(crate::i18n::t("Janela de vídeo fechada.")); break End::Closed; }
+                st = p.child.wait() => {
+                    if closed_by_user(&st) {
+                        log(crate::i18n::t("Janela de vídeo fechada."));
+                        break End::Closed;
+                    }
+                    break End::Lost(anyhow!("{}", crate::tr!("o player de vídeo parou", "the video player stopped")));
+                }
                 ev = ctl_rx.recv() => {
                     match ev {
                         Some(CtlEv::Msg(v)) => {
