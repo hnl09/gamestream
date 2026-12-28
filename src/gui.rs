@@ -1472,7 +1472,7 @@ impl App {
                     ui.label(RichText::new(crate::i18n::t("Preparando a transmissão...")).size(17.0).strong());
                 });
                 if let Some(p) = *crate::updater::FFMPEG_PROGRESS.lock().unwrap() {
-                    ui.label(crate::i18n::t("Baixando o encoder de vídeo (FFmpeg, ~90 MB). Necessário apenas na primeira transmissão."));
+                    ui.label(crate::i18n::t("Baixando o encoder de vídeo (FFmpeg, ~90 MB). Acontece só uma vez."));
                     ui.add(egui::ProgressBar::new(p).show_percentage().fill(pal().accent));
                 } else {
                     hint(ui, crate::i18n::t("Detectando o encoder da placa de vídeo e inicializando a conexão."));
@@ -1650,6 +1650,9 @@ impl App {
                     )
                     .wrap(),
                 );
+            }
+            if let Some(t) = &st.encoder_warn {
+                ui.add(egui::Label::new(RichText::new(format!("\u{E4E0} {t}")).color(warn)).wrap());
             }
             if st.recording.is_some() {
                 dot_label(ui, RichText::new(crate::i18n::t("Gravando")).small(), pal().live);

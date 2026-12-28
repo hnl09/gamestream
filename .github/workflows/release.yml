@@ -31,6 +31,9 @@ jobs:
           New-Item -ItemType Directory deps | Out-Null
           Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile deps\ffmpeg.zip
           Expand-Archive deps\ffmpeg.zip deps\ffmpeg
+          # FFmpeg 8.1: aceita drivers NVIDIA antigos (GTX 10 e anteriores). O app só baixa em quem precisa.
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip" -OutFile deps\compat.zip
+          Expand-Archive deps\compat.zip deps\compat
           Invoke-WebRequest "https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-pc-windows-msvc.zip" -OutFile deps\mpv.zip
           Expand-Archive deps\mpv.zip deps\mpv
           $ff = (Get-ChildItem deps\ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName
@@ -62,11 +65,15 @@ jobs:
           (Get-FileHash out\gamestream.exe -Algorithm SHA256).Hash.ToLower() | Out-File -NoNewline -Encoding ascii out\gamestream.exe.sha256
 
           # FFmpeg comprimido: o app baixa sozinho na primeira transmissão.
-          $ff = (Get-ChildItem deps\ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName
-          $in = [IO.File]::OpenRead($ff); $o = [IO.File]::Create("out\ffmpeg.exe.gz")
-          $gz = New-Object IO.Compression.GZipStream($o, [IO.Compression.CompressionLevel]::Optimal)
-          $in.CopyTo($gz); $gz.Dispose(); $in.Dispose(); $o.Dispose()
-          (Get-FileHash out\ffmpeg.exe.gz -Algorithm SHA256).Hash.ToLower() | Out-File -NoNewline -Encoding ascii out\ffmpeg.exe.gz.sha256
+          # O compatível (ffmpeg-compat) só é baixado em placas NVIDIA com driver antigo.
+          foreach ($p in @(@("ffmpeg", "ffmpeg.exe.gz"), @("compat", "ffmpeg-compat.exe.gz"))) {
+            $ff = (Get-ChildItem "deps\$($p[0])" -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName
+            $gzFile = "out\$($p[1])"
+            $in = [IO.File]::OpenRead($ff); $o = [IO.File]::Create($gzFile)
+            $gz = New-Object IO.Compression.GZipStream($o, [IO.Compression.CompressionLevel]::Optimal)
+            $in.CopyTo($gz); $gz.Dispose(); $in.Dispose(); $o.Dispose()
+            (Get-FileHash $gzFile -Algorithm SHA256).Hash.ToLower() | Out-File -NoNewline -Encoding ascii "$gzFile.sha256"
+          }
 
           # App Android (montado e assinado no PC do desenvolvedor por android/build.ps1).
           if (Test-Path android\GameStream.apk) { Copy-Item android\GameStream.apk out\ }

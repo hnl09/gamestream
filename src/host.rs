@@ -617,6 +617,7 @@ async fn run_preview(vtx: &broadcast::Sender<VideoChunk>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct HostOpts {
     pub port: u16,
     pub source: Source,
@@ -824,6 +825,82 @@ async fn detect_encoder(o: &HostOpts, cap: &Capture) -> Result<(Enc, bool)> {
         }
     }
     bail!(crate::i18n::t("nenhum encoder HEVC disponível. Verifique se o ffmpeg.exe está na pasta do GameStream."))
+}
+
+/// O FFmpeg recusou a placa NVIDIA porque o driver dela é antigo demais para ele?
+fn is_old_driver_error(stderr: &str) -> bool {
+    stderr.contains("does not support the required nvenc API version") || stderr.contains("minimum required Nvidia driver")
+}
+
+/// Testa só o encoder da NVIDIA, com uma imagem gerada (não depende da captura da tela).
+async fn nvidia_driver_too_old(ffmpeg: &str) -> bool {
+    let out = Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "color=black:s=640x360:r=30"])
+        .args(["-frames:v", "3", "-c:v", "hevc_nvenc", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(10), out).await {
+        Ok(Ok(o)) => !o.status.success() && is_old_driver_error(&String::from_utf8_lossy(&o.stderr)),
+        _ => false,
+    }
+}
+
+/// Escolhe o encoder. Se a placa for NVIDIA com um driver que o FFmpeg normal não aceita (a série
+/// GTX 10 parou no driver 580), usa o FFmpeg compatível, baixado só nesse caso. Quem já codifica direto
+/// na placa não passa por aqui: continua com o FFmpeg de sempre.
+async fn choose_encoder(o: &mut HostOpts, gfx: &mut bool, cap: &mut Capture) -> Result<(Enc, bool)> {
+    let may_use_nvidia = matches!(o.encoder.as_str(), "auto" | "nvenc" | "");
+    // Já precisou do compatível antes: vai direto para ele (se o driver continuar antigo).
+    let known_old = may_use_nvidia
+        && tokio::task::spawn_blocking(crate::updater::ffmpeg_compat_present).await?.is_some()
+        && nvidia_driver_too_old(&o.ffmpeg).await;
+    let mut normal = None;
+    if !known_old {
+        let found = detect_encoder(o, cap).await;
+        if !may_use_nvidia || matches!(found, Ok((_, false))) || !nvidia_driver_too_old(&o.ffmpeg).await {
+            if matches!(found, Ok((Enc::X265, _))) && o.encoder != "cpu" {
+                state::host(|h| h.encoder_warn = Some(slow_encoder_text()));
+            }
+            return found;
+        }
+        normal = Some(found);
+    }
+    log(crate::i18n::t("[encoder] o driver da sua placa NVIDIA é antigo para o encoder normal; usando o compatível."));
+    match tokio::task::spawn_blocking(crate::updater::ensure_ffmpeg_compat).await? {
+        Ok(ffmpeg) => {
+            let compat = HostOpts { ffmpeg, encoder: "nvenc".into(), ..o.clone() };
+            let compat_gfx = has_gfxcapture(&compat.ffmpeg).await;
+            let compat_cap = capture_for(&compat.source, compat_gfx)?;
+            if let Ok(found) = detect_encoder(&compat, &compat_cap).await {
+                o.ffmpeg = compat.ffmpeg;
+                *gfx = compat_gfx;
+                *cap = compat_cap;
+                return Ok(found);
+            }
+            log(crate::i18n::t("[encoder] o encoder compatível também não funcionou nesta placa."));
+        }
+        Err(e) => log(crate::tr!("[encoder] não foi possível baixar o encoder compatível: {e:#}", "[encoder] could not download the compatible encoder: {e:#}")),
+    }
+    let normal = match normal {
+        Some(n) => n,
+        None => detect_encoder(o, cap).await,
+    };
+    if normal.is_ok() {
+        state::host(|h| h.encoder_warn = Some(slow_encoder_text()));
+    }
+    normal
+}
+
+/// Aviso de que a placa de vídeo não está comprimindo a transmissão.
+fn slow_encoder_text() -> String {
+    crate::tr!(
+        "Sua placa de vídeo não está sendo usada para comprimir a transmissão: a imagem pode travar para quem assiste. Atualize o driver dela ou use 30 FPS em Qualidade.",
+        "Your graphics card is not being used to compress the stream: the picture may stutter for viewers. Update its driver or use 30 FPS in Quality."
+    )
 }
 
 /// Transforma a escolha de áudio da interface numa fonte concreta (e uma descrição para o log).
@@ -1462,8 +1539,8 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
             log(crate::tr!("[player] {e:#} (a pré-visualização e as câmeras ficam indisponíveis)", "[player] {e:#} (preview and cameras unavailable)"));
         }
     }
-    let gfx = has_gfxcapture(&o.ffmpeg).await;
-    let cap = capture_for(&o.source, gfx)?;
+    let mut gfx = has_gfxcapture(&o.ffmpeg).await;
+    let mut cap = capture_for(&o.source, gfx)?;
     if let Source::Window { .. } = &o.source {
         if gfx {
             log(crate::i18n::t("Captura nativa de janela ativa (Windows Graphics Capture)."));
@@ -1472,7 +1549,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
         }
     }
     log(crate::i18n::t("Detectando encoder de vídeo..."));
-    let (enc, cpu_copy) = detect_encoder(&o, &cap).await?;
+    let (enc, cpu_copy) = choose_encoder(&mut o, &mut gfx, &mut cap).await?;
     let start_br = if o.auto_bitrate { (o.bitrate_mbps * 7 / 10).max(MIN_BITRATE) } else { o.bitrate_mbps };
     let src_desc = match &o.source {
         Source::Monitor(i) => crate::tr!("monitor {}", "monitor {}", i + 1),
@@ -2352,4 +2429,17 @@ async fn handle_viewer(
         Ok(()) => log(crate::tr!("[espectador] - {who} desconectado", "[viewer] - {who} disconnected")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn old_nvidia_driver() {
+        let e = "[hevc_nvenc @ 0] Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0\n\
+                 [hevc_nvenc @ 0] The minimum required Nvidia driver for nvenc is 610.00 or newer";
+        assert!(super::is_old_driver_error(e));
+        // PC sem placa NVIDIA: nada a baixar.
+        assert!(!super::is_old_driver_error("[hevc_nvenc @ 0] Cannot load nvEncodeAPI64.dll"));
+        assert!(!super::is_old_driver_error("[hevc_nvenc @ 0] No capable devices found"));
+    }
 }

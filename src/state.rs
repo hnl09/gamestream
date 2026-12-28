@@ -18,6 +18,8 @@ pub struct Member {
 #[derive(Default, Clone)]
 pub struct HostStatus {
     pub encoder: String,
+    /// A placa de vídeo não está comprimindo a transmissão (texto do aviso).
+    pub encoder_warn: Option<String>,
     /// Código curto derivado do certificado do host (para conferir por voz com quem assiste).
     pub security_code: String,
     pub mbps: f64,

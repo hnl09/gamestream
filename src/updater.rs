@@ -302,8 +302,7 @@ pub fn ffmpeg_present() -> Option<String> {
 
 /// Garante um ffmpeg.exe: usa o da pasta do GameStream, o do PATH, ou baixa da release desta versão.
 pub fn ensure_ffmpeg() -> Result<String> {
-    let dir = exe_dir()?;
-    let local = dir.join("ffmpeg.exe");
+    let local = exe_dir()?.join("ffmpeg.exe");
     if local.exists() && ffmpeg_works(&local) {
         return Ok(local.to_string_lossy().into_owned());
     }
@@ -311,17 +310,43 @@ pub fn ensure_ffmpeg() -> Result<String> {
         return Ok("ffmpeg".into());
     }
     log(crate::i18n::t("Baixando o encoder de vídeo (FFmpeg, ~90 MB). Este download ocorre apenas uma vez."));
+    install_ffmpeg("ffmpeg.exe")
+}
+
+/// FFmpeg para placas NVIDIA com driver antigo (a série GTX 10 parou no driver 580, e o FFmpeg normal
+/// exige um mais novo). Fica ao lado do normal e só é baixado em quem precisa.
+const FFMPEG_COMPAT: &str = "ffmpeg-compat.exe";
+
+/// O FFmpeg compatível já está na pasta do GameStream?
+pub fn ffmpeg_compat_present() -> Option<String> {
+    let local = exe_dir().ok()?.join(FFMPEG_COMPAT);
+    (local.exists() && ffmpeg_works(&local)).then(|| local.to_string_lossy().into_owned())
+}
+
+/// Garante o FFmpeg compatível (baixa uma única vez).
+pub fn ensure_ffmpeg_compat() -> Result<String> {
+    if let Some(f) = ffmpeg_compat_present() {
+        return Ok(f);
+    }
+    log(crate::i18n::t("Baixando um encoder de vídeo compatível com a sua placa NVIDIA (~90 MB). Este download ocorre apenas uma vez."));
+    install_ffmpeg(FFMPEG_COMPAT)
+}
+
+/// Baixa `<name>.gz` da release, confere o SHA-256 e descompacta na pasta do GameStream.
+fn install_ffmpeg(name: &str) -> Result<String> {
+    let dir = exe_dir()?;
+    let local = dir.join(name);
     *FFMPEG_PROGRESS.lock().unwrap() = Some(0.0);
     let r = (|| -> Result<String> {
         let (base, latest) = download_base();
-        let gz = download(&format!("{base}/ffmpeg.exe.gz"), |p| *FFMPEG_PROGRESS.lock().unwrap() = Some(p))
+        let gz = download(&format!("{base}/{name}.gz"), |p| *FFMPEG_PROGRESS.lock().unwrap() = Some(p))
             .or_else(|_| {
                 // Versão sem release (ex.: compilada localmente): tenta a última release.
-                download(&format!("{latest}/ffmpeg.exe.gz"), |p| *FFMPEG_PROGRESS.lock().unwrap() = Some(p))
+                download(&format!("{latest}/{name}.gz"), |p| *FFMPEG_PROGRESS.lock().unwrap() = Some(p))
             })
             .context(crate::i18n::t("não foi possível baixar o FFmpeg"))?;
-        let sha = download(&format!("{base}/ffmpeg.exe.gz.sha256"), |_| {})
-            .or_else(|_| download(&format!("{latest}/ffmpeg.exe.gz.sha256"), |_| {}));
+        let sha = download(&format!("{base}/{name}.gz.sha256"), |_| {})
+            .or_else(|_| download(&format!("{latest}/{name}.gz.sha256"), |_| {}));
         if let Ok(sha) = sha {
             let expected = String::from_utf8_lossy(&sha).split_whitespace().next().unwrap_or("").to_lowercase();
             if expected != sha256_hex(&gz) {
@@ -330,7 +355,7 @@ pub fn ensure_ffmpeg() -> Result<String> {
         }
         let mut exe = Vec::new();
         flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut exe).context(crate::i18n::t("arquivo do FFmpeg corrompido"))?;
-        let tmp = dir.join("ffmpeg.exe.part");
+        let tmp = dir.join(format!("{name}.part"));
         std::fs::File::create(&tmp)
             .and_then(|mut f| f.write_all(&exe))
             .context(crate::i18n::t("sem permissão de gravação na pasta do GameStream"))?;

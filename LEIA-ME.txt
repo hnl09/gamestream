@@ -240,6 +240,8 @@ ARQUIVOS
 - mpv.exe (player de vídeo): baixado automaticamente na primeira vez que você assiste.
   - ffmpeg.exe: obtido automaticamente na primeira transmissão (necessário
     para transmitir e para salvar clipes).
+  - ffmpeg-compat.exe: só em placas NVIDIA com driver antigo (como a série
+    GTX 10); também é baixado automaticamente.
   - Placas de vídeo AMD, NVIDIA e Intel são suportadas; o encoder é
     selecionado automaticamente.
 

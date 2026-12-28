@@ -1,7 +1,7 @@
 Componentes de terceiros distribuídos junto com o GameStream
 ============================================================
 
-ffmpeg.exe
+ffmpeg.exe (e ffmpeg-compat.exe, a versão 8.1, em placas NVIDIA com driver antigo)
   FFmpeg - https://ffmpeg.org
   Build: BtbN/FFmpeg-Builds (win64-gpl) - https://github.com/BtbN/FFmpeg-Builds
   Licença: GNU GPL v3. Código-fonte: https://ffmpeg.org/download.html
