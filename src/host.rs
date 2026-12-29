@@ -565,6 +565,7 @@ async fn run_preview(vtx: &broadcast::Sender<VideoChunk>) -> Result<()> {
                         Some(crate::viewer::OverlayEv::Chat(t)) => send_chat(&t),
                         Some(crate::viewer::OverlayEv::React(r)) => send_react(&r),
                         Some(crate::viewer::OverlayEv::Clip) => save_replay(),
+                        Some(crate::viewer::OverlayEv::Close) => set_preview(false),
                         Some(crate::viewer::OverlayEv::Ping(x, y)) => send_ping(x, y),
                         Some(crate::viewer::OverlayEv::Draw(pts)) => send_draw(pts),
                         None => break,

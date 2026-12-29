@@ -15,7 +15,7 @@ use windows::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             BeginPaint, CreateEllipticRgn, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-            RoundRect, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY,
+            RoundRect, SelectClipRgn, SelectObject, SetBkMode, HBRUSH, SetTextColor, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY,
             DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ,
             OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
         },
@@ -75,7 +75,7 @@ pub fn show(title: &str, body: &str, code: &str, png: Option<&[u8]>) {
             hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
             // Fundo escuro: se o Windows mostrar a janela antes do primeiro desenho, fica escura (e
             // não branca).
-            hbrBackground: CreateSolidBrush(rgb(0x1e, 0x1f, 0x26)),
+            hbrBackground: class_brush(),
             ..Default::default()
         };
         RegisterClassW(&wc); // falha se já registrada: tudo bem
@@ -86,7 +86,8 @@ pub fn show(title: &str, body: &str, code: &str, png: Option<&[u8]>) {
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class,
-            w!("GameStream"),
+            // Não pode ser "GameStream": a janela principal é achada por esse título (ver tray.rs).
+            w!("GameStream - aviso"),
             WS_POPUP,
             x,
             y,
@@ -121,6 +122,12 @@ pub fn show(title: &str, body: &str, code: &str, png: Option<&[u8]>) {
     if crate::settings::sounds() {
         crate::sounds::play(crate::sounds::Sound::Join);
     }
+}
+
+/// Pincel do fundo da classe, criado uma vez só (a classe é registrada uma vez por execução).
+fn class_brush() -> HBRUSH {
+    static BRUSH: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    HBRUSH(*BRUSH.get_or_init(|| unsafe { CreateSolidBrush(rgb(0x1e, 0x1f, 0x26)).0 as isize }) as _)
 }
 
 pub fn close() {

@@ -114,6 +114,8 @@ pub enum OverlayEv {
     Draw(Vec<(f32, f32)>),
     /// Salvar os últimos 30 s (botão "Clipe" do painel).
     Clip,
+    /// A pessoa fechou a janela (X, Alt+F4 ou Q).
+    Close,
 }
 
 /// O que a interface (ou o terminal) manda para o transmissor.
@@ -275,6 +277,7 @@ fn overlay_event(v: &serde_json::Value) -> Option<OverlayEv> {
         "gs-out-chat" => Some(OverlayEv::Chat(text)),
         "gs-out-react" => Some(OverlayEv::React(text)),
         "gs-out-clip" => Some(OverlayEv::Clip),
+        "gs-out-close" => Some(OverlayEv::Close),
         "gs-out-draw" => {
             let pts: Vec<(f32, f32)> = text
                 .split(';')
@@ -428,6 +431,17 @@ struct Player {
     osd_tx: tokio::sync::mpsc::UnboundedSender<String>,
     ev_rx: tokio::sync::mpsc::UnboundedReceiver<OverlayEv>,
     ipc: tokio::task::JoinHandle<()>,
+    /// Avisado quando a pessoa fecha a janela (o mpv pode ficar preso e não terminar sozinho).
+    closed: Arc<tokio::sync::Notify>,
+}
+
+/// Espera o player acabar. `true` = a pessoa fechou a janela; `false` = ele travou (a janela deve
+/// voltar). Sem vídeo chegando o mpv não termina ao fechar no X: vale o aviso que ele manda antes.
+async fn player_gone(child: &mut tokio::process::Child, closed: &tokio::sync::Notify) -> bool {
+    tokio::select! {
+        st = child.wait() => closed_by_user(&st),
+        _ = closed.notified() => true,
+    }
 }
 
 impl Drop for Player {
@@ -470,8 +484,8 @@ async fn run_inner(o: ViewOpts) -> Result<()> {
         let joined = match player.as_mut() {
             Some(p) => tokio::select! {
                 r = joining => r,
-                st = p.child.wait() => {
-                    if closed_by_user(&st) {
+                by_user = player_gone(&mut p.child, &p.closed) => {
+                    if by_user {
                         log(crate::i18n::t("Janela de vídeo fechada."));
                         return Ok(());
                     }
@@ -526,8 +540,8 @@ async fn run_inner(o: ViewOpts) -> Result<()> {
                     Some(p) => {
                         tokio::select! {
                             _ = tokio::time::sleep(wait) => {}
-                            st = p.child.wait() => {
-                                if closed_by_user(&st) {
+                            by_user = player_gone(&mut p.child, &p.closed) => {
+                                if by_user {
                                     log(crate::i18n::t("Janela de vídeo fechada."));
                                     return Ok(());
                                 }
@@ -568,7 +582,19 @@ async fn run_inner(o: ViewOpts) -> Result<()> {
                 if let Some(p) = &player {
                     let _ = p.osd_tx.send(osd_status_cmd(&text));
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                let wait = Duration::from_secs(3);
+                match player.as_mut() {
+                    Some(p) => {
+                        if let Ok(by_user) = tokio::time::timeout(wait, player_gone(&mut p.child, &p.closed)).await {
+                            if by_user {
+                                log(crate::i18n::t("Janela de vídeo fechada."));
+                                return Ok(());
+                            }
+                            player = None;
+                        }
+                    }
+                    None => tokio::time::sleep(wait).await,
+                }
                 continue;
             }
             End::Fatal(e) => return Err(e),
@@ -784,8 +810,10 @@ fn start_player(o: &ViewOpts, via: &str) -> Result<Player> {
     let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().context("stdin do player")?));
     let (osd_tx, osd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-    let ipc = tokio::spawn(async move { mpv_control(&pipe, osd_rx, ev_tx).await });
-    Ok(Player { child, stdin, osd_tx, ev_rx, ipc })
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let on_close = closed.clone();
+    let ipc = tokio::spawn(async move { mpv_control(&pipe, osd_rx, ev_tx, on_close).await });
+    Ok(Player { child, stdin, osd_tx, ev_rx, ipc, closed })
 }
 
 async fn session(
@@ -821,11 +849,9 @@ async fn session(
     // Fechar a janela do vídeo (X, Alt+F4) também derruba o envio do vídeo para ela, e esse erro pode
     // chegar antes do aviso de que o player terminou: não é queda de conexão, é a pessoa saindo.
     if matches!(end, End::Lost(_)) && conn.close_reason().is_none() {
-        if let Ok(st) = tokio::time::timeout(Duration::from_secs(2), p.child.wait()).await {
-            if closed_by_user(&st) {
-                log(crate::i18n::t("Janela de vídeo fechada."));
-                end = End::Closed;
-            }
+        if let Ok(true) = tokio::time::timeout(Duration::from_secs(2), player_gone(&mut p.child, &p.closed)).await {
+            log(crate::i18n::t("Janela de vídeo fechada."));
+            end = End::Closed;
         }
     }
     conn.close(0u32.into(), b"desconectado");
@@ -945,8 +971,8 @@ async fn run_session(
                         Err(e) => break End::Lost(e.into()),
                     }
                 }
-                st = p.child.wait() => {
-                    if closed_by_user(&st) {
+                by_user = player_gone(&mut p.child, &p.closed) => {
+                    if by_user {
                         log(crate::i18n::t("Janela de vídeo fechada."));
                         break End::Closed;
                     }
@@ -1134,6 +1160,7 @@ async fn run_session(
                         Some(OverlayEv::Chat(t)) => if let Some(t) = crate::control::clean_text(&t) { pending_out.push(serde_json::json!({ "t": "chat", "text": t })) },
                         Some(OverlayEv::React(r)) => if let Some(r) = crate::control::clean_react(&r) { pending_out.push(serde_json::json!({ "t": "react", "r": r })) },
                         Some(OverlayEv::Clip) => crate::clip::save(),
+                        Some(OverlayEv::Close) => {} // tratado em `player_gone`
                         Some(OverlayEv::Ping(x, y)) => pending_out.push(serde_json::json!({ "t": "ping", "x": x, "y": y })),
                         Some(OverlayEv::Draw(pts)) => {
                             let pts: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [x, y]).collect();
@@ -1412,6 +1439,7 @@ async fn mpv_control(
     pipe: &str,
     mut osd_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
     ev_tx: tokio::sync::mpsc::UnboundedSender<OverlayEv>,
+    closed: Arc<tokio::sync::Notify>,
 ) {
     let client = {
         let mut tries = 0;
@@ -1442,7 +1470,11 @@ async fn mpv_control(
             while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
                 if let Some(ev) = overlay_event(&v) {
-                    let _ = ev_tx.send(ev);
+                    if matches!(ev, OverlayEv::Close) {
+                        closed.notify_one();
+                    } else {
+                        let _ = ev_tx.send(ev);
+                    }
                     continue;
                 }
                 if v["event"] != "property-change" {

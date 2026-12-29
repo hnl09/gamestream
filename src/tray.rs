@@ -106,7 +106,7 @@ fn set_toolwindow(h: HWND, on: bool) {
 pub fn show_main() {
     if let Some(h) = main_window() {
         unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
             if HIDDEN.swap(false, Ordering::Relaxed) {
                 // Volta para onde estava e com botão na barra de tarefas (o estilo só vale
                 // na barra depois de esconder e mostrar de novo).
@@ -117,6 +117,12 @@ pub fn show_main() {
                 }
             }
             let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+            // Ficou fora da tela mesmo assim (posição perdida): traz para o canto do monitor principal.
+            let mut r = windows::Win32::Foundation::RECT::default();
+            if GetWindowRect(h, &mut r).is_ok() && r.left <= PARK + 1000 {
+                crate::logfile::write("[interface] a janela estava fora da tela; trazida de volta.");
+                let _ = SetWindowPos(h, None, 80, 80, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             let _ = SetForegroundWindow(h);
         }
         // De volta à barra de tarefas: garante o ícone (e o fundo) de novo.
@@ -124,7 +130,8 @@ pub fn show_main() {
     }
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
-    }}
+    }
+}
 
 /// "Esconde" a janela principal (o app continua na bandeja): tira da tela e da barra de tarefas.
 pub fn hide_main() {
@@ -270,15 +277,20 @@ fn wide(s: &str, out: &mut [u16]) {
     out[v.len()] = 0;
 }
 
+/// Ícone pequeno da bandeja, carregado uma vez só. Ele é usado a cada segundo: carregar de novo a cada
+/// vez gastava, em menos de uma hora, os 10.000 objetos gráficos que o Windows dá a cada programa, e
+/// aí a janela e os avisos ficavam invisíveis e o ícone virava o genérico. Não destruir.
 fn icon() -> HICON {
-    unsafe {
+    static ICON: OnceLock<isize> = OnceLock::new();
+    let h = *ICON.get_or_init(|| unsafe {
         let inst = GetModuleHandleW(None).unwrap_or_default();
         let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
         match LoadImageW(inst, PCWSTR(1 as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR) {
-            Ok(h) => HICON(h.0),
-            Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            Ok(h) => h.0 as isize,
+            Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default().0 as isize,
         }
-    }
+    });
+    HICON(h as _)
 }
 
 fn notify_data(hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
@@ -327,7 +339,8 @@ pub fn big_icon(png: Option<&[u8]>, size: i32) -> HICON {
         let inst = GetModuleHandleW(None).unwrap_or_default();
         match LoadImageW(inst, PCWSTR(1 as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR) {
             Ok(h) => HICON(h.0),
-            Err(_) => icon(),
+            // Do sistema (compartilhado): o DestroyIcon de quem pediu não o afeta.
+            Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
         }
     }
 }

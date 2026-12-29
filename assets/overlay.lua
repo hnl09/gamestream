@@ -736,3 +736,12 @@ for i, r in ipairs(REACTIONS) do
         mp.commandv("script-message", "gs-out-react", r)
     end)
 end
+-- Fechar a janela (X, Alt+F4) ou Q: avisa o GameStream antes de sair. Sem vídeo chegando (o
+-- transmissor parou ou a conexão caiu) o mpv fica preso esperando dados e não fecha sozinho; quem
+-- fecha então é o GameStream.
+for _, k in ipairs({ "CLOSE_WIN", "q", "Q" }) do
+    mp.add_forced_key_binding(k, "gs_close_" .. k, function()
+        mp.commandv("script-message", "gs-out-close", "1")
+        mp.command("quit")
+    end)
+end
