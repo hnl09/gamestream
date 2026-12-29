@@ -137,7 +137,7 @@ const PAIRS: &[(&str, &str)] = &[
     ("IPv4 público", "Public IPv4"),
     ("IPv4 público (porta aberta via UPnP)", "Public IPv4 (port opened via UPnP)"),
     ("IPv6 público", "Public IPv6"),
-    ("Inicia em 70% do máximo, reduz automaticamente quando há perda de pacotes e volta a aumentar quando a conexão se estabiliza. O ajuste acompanha o espectador com a conexão mais lenta.", "Starts at 70% of the maximum, lowers automatically on packet loss and rises again once the connection stabilizes. It follows the viewer with the slowest connection."),
+    ("Inicia no máximo, reduz automaticamente quando há perda de pacotes e volta a aumentar quando a conexão se estabiliza. O ajuste acompanha o espectador com a conexão mais lenta.", "Starts at the maximum, lowers automatically on packet loss and rises again once the connection stabilizes. It follows the viewer with the slowest connection."),
     ("Janela de vídeo", "Video window"),
     ("Janela de vídeo fechada.", "Video window closed."),
     ("Liberar", "Allow"),

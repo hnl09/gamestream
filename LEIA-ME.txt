@@ -169,8 +169,8 @@ GUIA DE BITRATE
     Exemplo: 15 Mbps para 4 espectadores = 72 Mbps de upload.
 
   Modo automático: o valor selecionado é o limite máximo. A transmissão inicia
-  em 70% desse valor, reduz 30% quando há perda de pacotes ou atraso e aumenta
-  15% a cada 20 segundos de conexão estável. Como todos os espectadores
+  nele, reduz 30% quando há perda de pacotes ou atraso e aumenta 15% a cada
+  10 segundos de conexão estável. Como todos os espectadores
   recebem o mesmo vídeo, o ajuste acompanha a conexão mais lenta.
 
 ------------------------------------------------------------

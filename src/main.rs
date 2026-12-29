@@ -9,6 +9,7 @@ mod control;
 mod follow;
 mod logfile;
 mod gui;
+mod hevcqp;
 mod host;
 mod i18n;
 mod invite;

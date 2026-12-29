@@ -1307,7 +1307,7 @@ impl App {
             row_body(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.auto_bitrate, true, crate::i18n::t("\u{E2DE} Automático"))
-                        .on_hover_text(crate::i18n::t("Inicia em 70% do máximo, reduz automaticamente quando há perda de pacotes e volta a aumentar quando a conexão se estabiliza. O ajuste acompanha o espectador com a conexão mais lenta."));
+                        .on_hover_text(crate::i18n::t("Inicia no máximo, reduz automaticamente quando há perda de pacotes e volta a aumentar quando a conexão se estabiliza. O ajuste acompanha o espectador com a conexão mais lenta."));
                     ui.selectable_value(&mut self.auto_bitrate, false, crate::i18n::t("\u{E3E2} Fixo"))
                         .on_hover_text(crate::i18n::t("Bitrate constante. Espectadores com conexão insuficiente podem ter travamentos."));
                 });

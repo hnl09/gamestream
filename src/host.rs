@@ -597,6 +597,13 @@ fn ffmpeg_args(o: &HostOpts, cap: &Capture, enc: Enc, cpu_copy: bool, bitrate: u
     encoder_args(graph, enc, &br, &buf, fps, test)
 }
 
+/// Modo do encoder da AMD: `true` = "lowlatency_high_quality" (mesmo atraso do outro e bem menos
+/// quadriculado em movimento); `false` = "ultralowlatency", para placas em que o primeiro não funciona
+/// ou não dá conta.
+static AMF_HQ: AtomicBool = AtomicBool::new(true);
+/// O modo de alta qualidade passou no teste desta placa (senão, nunca trocar para ele).
+static AMF_HQ_OK: AtomicBool = AtomicBool::new(false);
+
 fn encoder_args(graph: String, enc: Enc, br: &str, buf: &str, fps: u32, test: bool) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-filter_complex", &graph]
         .iter()
@@ -604,7 +611,9 @@ fn encoder_args(graph: String, enc: Enc, br: &str, buf: &str, fps: u32, test: bo
         .collect();
     let enc_args: &[&str] = match enc {
         Enc::Amf => &[
-            "-c:v", "hevc_amf", "-usage", "ultralowlatency", "-latency", "1", "-async_depth", "1",
+            "-c:v", "hevc_amf", "-usage",
+            if AMF_HQ.load(Ordering::Relaxed) { "lowlatency_high_quality" } else { "ultralowlatency" },
+            "-latency", "1", "-async_depth", "1",
             "-rc", "cbr", "-header_insertion_mode", "idr", "-forced_idr", "1",
         ],
         Enc::Nvenc => &[
@@ -650,6 +659,11 @@ async fn detect_encoder(o: &HostOpts, cap: &Capture) -> Result<(Enc, bool)> {
             (Enc::X265, true),
         ],
     };
+    if candidates.iter().any(|c| c.0 == Enc::Amf) {
+        let ok = amf_hq_works(&o.ffmpeg, o.fps).await;
+        AMF_HQ_OK.store(ok, Ordering::Relaxed);
+        AMF_HQ.store(ok, Ordering::Relaxed);
+    }
     for (enc, cpu_copy) in candidates {
         let fut = Command::new(&o.ffmpeg)
             .args(ffmpeg_args(o, cap, enc, cpu_copy, 10, true, None))
@@ -666,6 +680,48 @@ async fn detect_encoder(o: &HostOpts, cap: &Capture) -> Result<(Enc, bool)> {
         }
     }
     bail!(crate::i18n::t("nenhum encoder HEVC disponível. Verifique se o ffmpeg.exe está na pasta do GameStream."))
+}
+
+/// O modo de alta qualidade da AMD funciona nesta placa, com folga de pelo menos 2x para a transmissão?
+/// Comprime 2 segundos de vídeo gerado (não depende da captura da tela).
+async fn amf_hq_works(ffmpeg: &str, fps: u32) -> bool {
+    let fut = Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i"])
+        .arg(format!("color=gray:s=1920x1080:r={fps},format=nv12"))
+        .args(["-frames:v", &(fps * 2).to_string(), "-c:v", "hevc_amf", "-usage", "lowlatency_high_quality"])
+        .args(["-latency", "1", "-async_depth", "1", "-rc", "cbr", "-b:v", "10M", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true)
+        .status();
+    // 1 s para os 2 s de vídeo, mais o tempo de abrir o FFmpeg e o driver.
+    if !matches!(tokio::time::timeout(Duration::from_millis(1800), fut).await, Ok(Ok(st)) if st.success()) {
+        return false;
+    }
+    // Placas antigas (ex.: RX 580) podem não conhecer o modo. O FFmpeg não avisa: segue no modo padrão da
+    // placa, que não é de baixo atraso. Nesse caso o vídeo sai idêntico ao gerado sem pedir modo nenhum.
+    let (hq, default) = tokio::join!(amf_sample_md5(ffmpeg, Some("lowlatency_high_quality")), amf_sample_md5(ffmpeg, None));
+    matches!((hq, default), (Some(a), Some(b)) if a != b)
+}
+
+/// MD5 de um vídeo curto (sempre o mesmo) comprimido pela placa AMD no modo pedido.
+async fn amf_sample_md5(ffmpeg: &str, usage: Option<&str>) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i"])
+        .arg("testsrc2=s=640x360:r=30,noise=alls=20:allf=t:all_seed=7,format=nv12")
+        .args(["-frames:v", "60", "-c:v", "hevc_amf"]);
+    if let Some(u) = usage {
+        cmd.args(["-usage", u]);
+    }
+    cmd.args(["-latency", "1", "-async_depth", "1", "-rc", "cbr", "-b:v", "1M", "-maxrate", "1M", "-bufsize", "500k", "-g", "30", "-f", "md5", "-"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await.ok()?.ok()?;
+    (out.status.success() && out.stdout.starts_with(b"MD5=")).then_some(out.stdout)
 }
 
 /// O FFmpeg recusou a placa NVIDIA porque o driver dela é antigo demais para ele?
@@ -953,6 +1009,8 @@ async fn encoder_loop(
     // Captura alternativa (Windows Graphics Capture) adotada depois de falhas do ddagrab.
     let mut fallback: Option<Capture> = None;
     let mut tip_shown = false;
+    // Encoder travado na qualidade mínima: quando foi reiniciado por isso e quantas vezes seguidas.
+    let mut unstuck: Option<(Instant, u32)> = None;
     loop {
         // Ninguém assistindo (nem a pré-visualização aberta): pausa a codificação para poupar a placa
         // de vídeo; volta assim que alguém entra (ele recebe a imagem a partir do primeiro keyframe).
@@ -985,13 +1043,22 @@ async fn encoder_loop(
                 log(format!("[ffmpeg] {l}"));
             }
         });
-        // Termina (Ok) quando o FFmpeg para de enviar vídeo.
+        // Reinício por travamento: no máximo a cada 10 s, e cada vez mais espaçado se não resolver
+        // (ex.: uma tela que o encoder realmente comprime assim).
+        let unstick_after = unstuck.map(|(at, n)| at + Duration::from_secs((10u64 << n.min(4)).min(120)));
+        let mut watch = crate::hevcqp::StuckWatch::new(br);
+        // Termina quando o FFmpeg para de enviar vídeo (None) ou trava na qualidade mínima (Some(Mbps)).
         let read = async {
             let mut buf = vec![0u8; 1 << 20];
             loop {
                 let n = stdout.read(&mut buf).await?;
                 if n == 0 {
-                    return anyhow::Ok(());
+                    return anyhow::Ok(None);
+                }
+                if let Some(mbps) = watch.feed(&buf[..n]) {
+                    if unstick_after.is_none_or(|t| Instant::now() >= t) {
+                        return Ok(Some(mbps));
+                    }
                 }
                 bytes_out.fetch_add(n as u64, Ordering::Relaxed);
                 let mut raw = Bytes::copy_from_slice(&buf[..n]);
@@ -1010,8 +1077,24 @@ async fn encoder_loop(
         };
         tokio::select! {
             r = read => {
-                r?;
+                let stuck = r?;
                 let _ = child.kill().await;
+                if let Some(mbps) = stuck {
+                    let n = match unstuck {
+                        Some((at, n)) if at.elapsed() < Duration::from_secs(300) => n + 1,
+                        _ => 0,
+                    };
+                    // Voltou a travar logo: tenta o outro modo do encoder da AMD.
+                    if enc == Enc::Amf && AMF_HQ_OK.load(Ordering::Relaxed) && unstuck.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
+                        AMF_HQ.fetch_xor(true, Ordering::Relaxed);
+                    }
+                    unstuck = Some((Instant::now(), n));
+                    log(crate::tr!(
+                        "[encoder] a placa de vídeo travou na qualidade mínima ({mbps:.1} de {br} Mbps); reiniciando o encoder.",
+                        "[encoder] the graphics card got stuck at minimum quality ({mbps:.1} of {br} Mbps); restarting the encoder."
+                    ));
+                    continue;
+                }
                 // O Windows interrompe a captura quando um jogo entra/sai de tela cheia exclusiva ou muda a
                 // resolução (DXGI_ERROR_ACCESS_LOST). Reinicia o encoder sem derrubar os espectadores; eles
                 // retomam no próximo keyframe. Nunca desiste: a transmissão só termina quando o usuário parar.
@@ -1391,7 +1474,8 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     }
     log(crate::i18n::t("Detectando encoder de vídeo..."));
     let (enc, cpu_copy) = choose_encoder(&mut o, &mut gfx, &mut cap).await?;
-    let start_br = if o.auto_bitrate { (o.bitrate_mbps * 7 / 10).max(MIN_BITRATE) } else { o.bitrate_mbps };
+    // O automático já começa no teto: se a conexão não der conta, ele baixa em poucos segundos.
+    let start_br = o.bitrate_mbps;
     let src_desc = match &o.source {
         Source::Monitor(i) => crate::tr!("monitor {}", "monitor {}", i + 1),
         Source::Window { title, .. } => crate::tr!("janela \"{title}\"", "window \"{title}\""),
@@ -1618,7 +1702,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     let rec_rx = vtx.subscribe();
 
     // Qualidade: bitrate automático (se ligado) e versão leve para quem tem a conexão mais fraca.
-    let controller = bitrate_controller(start_br, if o.auto_bitrate { o.bitrate_mbps } else { start_br }, o.auto_bitrate, br_tx, low_br_tx, viewers.clone());
+    let controller = bitrate_controller(start_br, start_br, o.auto_bitrate, br_tx, low_br_tx, viewers.clone());
 
     let accept = {
         let ep = ep.clone();
