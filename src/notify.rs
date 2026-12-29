@@ -1,13 +1,14 @@
 //! Amigos: quem está ao vivo, o que está jogando, quem está online, e os avisos.
 //!
-//! Quem já assistiu a uma transmissão tem a sala dela nas "Salas recentes". Com o GameStream aberto
+//! Quem já assistiu a uma transmissão tem a sala dela nas "Salas recentes", e quem entrou na sua
+//! transmissão também aparece lá. Com o GameStream aberto
 //! (mesmo só na bandeja), o app fica "de olho" em cada uma dessas salas: uma conexão parada com o
 //! servidor de encontro, sem perguntar nada. O servidor avisa na hora quando o estado da sala muda
 //! (entrou/saiu do ar, mudou de jogo, o dono abriu/fechou o GameStream) e quando o transmissor
 //! "chama os amigos". Aí aparece o aviso do GameStream no canto da tela (src/popup.rs); clicar nele
 //! abre o GameStream já entrando na sala.
 //!
-//! Este PC também avisa a própria sala que está online (se já transmitiu alguma vez), para os
+//! Este PC também avisa a própria sala que está online (se já transmitiu ou assistiu alguma vez), para os
 //! amigos verem o pontinho verde nas "Salas recentes" deles.
 //!
 //! Custo no servidor: só abrir as conexões (uma por sala recente + a de presença, ao abrir o app).
@@ -221,12 +222,44 @@ fn watch(server: String, code: String, stop: Arc<AtomicBool>, tx: mpsc::Sender<E
     );
 }
 
+/// Cria a sala deste PC, se ele nunca transmitiu, para poder aparecer nos amigos de quem ele assiste.
+/// O servidor só reconhece uma sala depois que ela abre uma vez: abre e fecha na hora, antes de alguém
+/// conhecer o código (ninguém recebe um aviso falso de "ao vivo"). Bloqueia por até alguns segundos.
+pub fn ensure_own_room() -> Result<()> {
+    if crate::room::own_code().is_some() {
+        return Ok(());
+    }
+    let id = crate::net::load_identity()?;
+    let (code, secret) = (crate::room::code_from_fp(&id.fingerprint), crate::room::load_secret());
+    let Some(server) = crate::room::server() else { return Ok(()) };
+    let mut ws = connect(&format!("{}/v1/room/{code}/host", server.replacen("http", "ws", 1)))?;
+    let invite = crate::invite::encode(&["127.0.0.1:1".parse()?], &id.fingerprint);
+    ws.send(tungstenite::Message::text(serde_json::json!({ "type": "hello", "invite": invite, "secret": secret }).to_string()))?;
+    let (began, mut last_ping) = (Instant::now(), Instant::now());
+    while began.elapsed() < Duration::from_secs(4) {
+        if next_text(&mut ws, &mut last_ping)?.is_some() {
+            break;
+        }
+    }
+    let _ = ws.close(None);
+    let _ = ws.flush();
+    Ok(())
+}
+
 /// Avisa a própria sala que este PC está com o GameStream aberto (os amigos veem "online").
-/// Só para quem já transmitiu (tem sala e segredo); quem nunca transmitiu não está na lista de ninguém.
+/// Só para quem já transmitiu ou assistiu alguém (tem sala e segredo).
 fn presence() {
     std::thread::sleep(FIRST);
-    let (Some(code), Some(secret), Some(server)) = (crate::room::own_code(), crate::room::saved_secret(), crate::room::server()) else {
-        return;
+    let (code, secret, server) = loop {
+        if let (Some(c), Some(s), Some(v)) = (crate::room::own_code(), crate::room::saved_secret(), crate::room::server()) {
+            break (c, s, v);
+        }
+        // A sala nasce quando a pessoa transmite ou assiste pela primeira vez: dá tempo de o servidor
+        // reconhecê-la antes de avisar.
+        std::thread::sleep(Duration::from_secs(10));
+        if crate::room::own_code().is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+        }
     };
     let url = format!("{}/v1/room/{code}/presence", server.replacen("http", "ws", 1));
     let never = AtomicBool::new(false);
@@ -351,7 +384,7 @@ fn announce(code: &str, kind: &Kind, act: Option<Activity>) -> bool {
     // Não avisa da sala que você já está assistindo nem da sua própria.
     let watching = crate::state::view(|v| v.phase == crate::state::ViewPhase::Connected);
     let own = crate::state::host(|h| h.room.clone()).map(|r| r.replace('-', ""));
-    if (watching && recent.first().is_some_and(|r| r.code == code)) || own.as_deref() == Some(code) {
+    if (watching && crate::settings::last_watched().is_some_and(|r| r.code == code)) || own.as_deref() == Some(code) {
         return true;
     }
     // Chamado de quem já saiu do ar (ficou na fila): não faz sentido.

@@ -667,6 +667,8 @@ async fn connect(
     if !reconnecting {
         view_phase(ViewPhase::Connecting, crate::i18n::t("Conectando..."));
     }
+    // Este PC também precisa de uma sala, para o transmissor ter você nos amigos (só na primeira vez).
+    let own_room = tokio::task::spawn_blocking(crate::notify::ensure_own_room);
     let mut ep = net::client_bind()?;
     let local_port = ep.local_addr()?.port();
     let reply_addrs: Vec<SocketAddr> = invite::local_addrs(local_port)
@@ -793,6 +795,7 @@ async fn connect(
     // Canal de controle: nome (e token de reconexão), chat, reações, apontar e desenhar.
     let ctl = match conn.open_bi().await {
         Ok((mut send, recv)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), own_room).await;
             let hello = serde_json::json!({
                 "t": "hello",
                 "name": crate::settings::nick(),
@@ -800,6 +803,7 @@ async fn connect(
                 "v": env!("CARGO_PKG_VERSION"),
                 "p": crate::control::PROTOCOL,
                 "vk": inv.fingerprint.map(|fp| crate::control::viewer_key(&fp)),
+                "room": crate::room::own_code(),
                 "avatar": crate::avatar::load().map(|a| crate::avatar::to_b64(&a)),
             });
             match crate::control::send(&mut send, &hello).await {

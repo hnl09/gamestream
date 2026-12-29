@@ -1920,6 +1920,7 @@ async fn handle_viewer(
     let mut version = String::new();
     let mut proto = 0u64;
     let mut trust_hash: Option<String> = None;
+    let mut own_room: Option<String> = None;
     if let Ok(Ok((send, recv))) = tokio::time::timeout(Duration::from_secs(3), conn.accept_bi()).await {
         let mut lines = BufReader::new(recv).lines();
         if let Ok(Ok(Some(l))) = tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await {
@@ -1928,6 +1929,7 @@ async fn handle_viewer(
                 if !n.is_empty() {
                     name = n;
                 }
+                own_room = v["room"].as_str().and_then(crate::room::parse_code);
                 token_in = v["token"].as_str().map(|t| t.chars().take(64).collect());
                 avatar = v["avatar"].as_str().and_then(crate::avatar::from_b64);
                 version = v["v"].as_str().unwrap_or("").chars().take(16).collect();
@@ -1985,6 +1987,13 @@ async fn handle_viewer(
     if approval {
         if let Some(h) = &trust_hash {
             crate::settings::trust(h, &name);
+        }
+    }
+    // Quem entra na sua transmissão também vira amigo (menos você mesmo, assistindo daqui).
+    if let Some(code) = own_room.filter(|c| crate::room::own_code().as_ref() != Some(c)) {
+        let n = if name == shown.to_string() { "" } else { name.as_str() };
+        if crate::settings::add_visitor(&code, n, avatar.as_deref().map(|a| a.as_slice())) {
+            log(crate::tr!("[amigos] {name} entrou na sua lista de amigos.", "[friends] {name} was added to your friends list."));
         }
     }
     TOKENS.lock().unwrap().insert(token.clone());

@@ -51,7 +51,7 @@ Vídeo HEVC acelerado pela placa de vídeo, conexão direta e criptografada entr
 - **Chamar amigos**: transmitindo, o botão "📣 Chamar amigos" mostra "Fulano está te chamando" para quem já te assistiu e está com o GameStream aberto (no máximo a cada 4 minutos).
 - **Economia de GPU**: sem ninguém assistindo (e sem a pré-visualização aberta), a codificação pausa sozinha e volta quando alguém entra.
 - **Reconexão automática**: se a conexão cair, o espectador volta sozinho em alguns segundos, na mesma janela de vídeo e sem passar de novo pela sala de espera.
-- **Amigos**: quem você já assistiu fica na lista de Assistir, com a foto de quem transmite, o selo **AO VIVO** (e o jogo) quando a pessoa está transmitindo e **● online** quando ela está com o GameStream aberto; entre com um clique.
+- **Amigos**: quem você já assistiu e quem já entrou na sua transmissão ficam na lista de Assistir, com a foto de quem transmite, o selo **AO VIVO** (e o jogo) quando a pessoa está transmitindo e **● online** quando ela está com o GameStream aberto; entre com um clique.
 - **Lembra as suas escolhas**: fonte, áudio, qualidade e demais opções voltam como você deixou (a senha nunca é salva).
 - **Painel por espectador**: ping, perda de pacotes e taxa de cada espectador.
 - **Pré-visualização local** da transmissão, sem áudio.

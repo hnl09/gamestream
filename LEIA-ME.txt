@@ -132,7 +132,8 @@ ASSISTIR
      Na lista de amigos, "● Online" mostra quem está com o GameStream aberto.
   9. Se a conexão cair, o aplicativo reconecta sozinho (até 3 minutos) na
      mesma janela de vídeo. As salas em que você entrou ficam na
-     lista de amigos para entrar de novo com um clique.
+     lista de amigos para entrar de novo com um clique. Quem entra na sua
+     transmissão também aparece na sua lista.
      "Áudio recebido" (em Assistir > "⋯" > Conexão) mostra se o som
      está chegando. Se
      houver nível mas nada for ouvido, confira a "Saída de áudio" escolhida

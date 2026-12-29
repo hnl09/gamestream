@@ -232,7 +232,7 @@ fn install_gpu_recovery() {
         let resume = if hosting {
             "host".to_string()
         } else if watching {
-            crate::settings::recent().first().map(|r| format!("view:{}", r.code)).unwrap_or_default()
+            crate::settings::last_watched().map(|r| format!("view:{}", r.code)).unwrap_or_default()
         } else {
             String::new()
         };
@@ -862,6 +862,16 @@ impl Task {
         if let Some(s) = self.stop.take() {
             let _ = s.send(());
         }
+    }
+}
+
+/// FPS salvo. Quem estava em 30 antes da v0.9.26 volta uma vez para 60, o padrão ("fps_reset" marca que
+/// já voltou); 30 escolhido depois disso é respeitado.
+fn saved_fps(p: &serde_json::Value) -> Option<u32> {
+    match p["fps"].as_u64()? {
+        30 if p["fps_reset"] != true => Some(60),
+        f @ (30 | 60 | 120) => Some(f as u32),
+        _ => None,
     }
 }
 
@@ -2432,7 +2442,7 @@ impl App {
     /// Barra fixa no rodapé com o botão principal da aba atual.
     // ---------- páginas do menu lateral ----------
 
-    /// Lista de amigos (quem você já assistiu): ao vivo primeiro. Devolve a sala em que o usuário
+    /// Lista de amigos (quem você já assistiu e quem entrou na sua transmissão): ao vivo primeiro. Devolve a sala em que o usuário
     /// clicou "Assistir".
     fn friends_card(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let mut recent = crate::settings::recent();
@@ -2446,8 +2456,8 @@ impl App {
         let mut connect_to: Option<String> = None;
         let (avatars, recent_av) = (&mut self.avatars, &self.recent_avatars.1);
         let help = crate::tr!(
-            "Quem você já assistiu aparece aqui. Quando alguém desta lista começa a transmitir, aparece um aviso no canto da tela (dá para desligar em Ajustes). Para aparecer na lista dos seus amigos, transmita uma vez para eles.",
-            "People you have watched show up here. When someone on this list starts streaming, a popup shows in the corner of the screen (you can turn it off in Settings). To show up on your friends' lists, stream to them once."
+            "Quem você já assistiu e quem já entrou na sua transmissão aparecem aqui. Quando alguém desta lista começa a transmitir, aparece um aviso no canto da tela (dá para desligar em Ajustes). Você também aparece na lista de quem você assiste.",
+            "People you have watched and people who joined your stream show up here. When someone on this list starts streaming, a popup shows in the corner of the screen (you can turn it off in Settings). You also show up on the list of whoever you watch."
         );
         card_help(ui, &crate::tr!("Amigos", "Friends"), &help, |ui| {
             if recent.is_empty() {
@@ -2910,6 +2920,7 @@ impl App {
             "auto_bitrate": self.auto_bitrate,
             "bitrate": self.bitrate,
             "fps": self.fps,
+            "fps_reset": true,
             "upnp": self.upnp,
             "encoder": self.encoder,
             "approval": self.approval,
@@ -2977,10 +2988,7 @@ impl App {
         self.mic = p["mic"].as_str().filter(|m| self.in_devices.iter().any(|d| d == m)).map(String::from);
         self.auto_bitrate = b("auto_bitrate", self.auto_bitrate);
         self.bitrate = n("bitrate", self.bitrate).clamp(host::MIN_BITRATE, 200);
-        self.fps = match n("fps", self.fps) {
-            f @ (30 | 60 | 120) => f,
-            _ => self.fps,
-        };
+        self.fps = saved_fps(&p).unwrap_or(self.fps);
         self.upnp = b("upnp", self.upnp);
         if let Some(e) = p["encoder"].as_str() {
             self.encoder = e.to_string();
@@ -3429,5 +3437,21 @@ fn ago(ts: u64) -> String {
         crate::tr!("há 1 dia", "1 day ago")
     } else {
         crate::tr!("há {} dias", "{} days ago", d / 86400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::saved_fps;
+    use serde_json::json;
+
+    #[test]
+    fn fps_30_volta_para_60_uma_vez() {
+        assert_eq!(saved_fps(&json!({ "fps": 30 })), Some(60));
+        assert_eq!(saved_fps(&json!({ "fps": 30, "fps_reset": true })), Some(30));
+        assert_eq!(saved_fps(&json!({ "fps": 120 })), Some(120));
+        assert_eq!(saved_fps(&json!({ "fps": 60, "fps_reset": true })), Some(60));
+        assert_eq!(saved_fps(&json!({ "fps": 45 })), None);
+        assert_eq!(saved_fps(&json!({})), None);
     }
 }

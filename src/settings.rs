@@ -22,6 +22,8 @@ pub struct Recent {
     pub name: String,
     /// Última vez (segundos desde 1970).
     pub last: u64,
+    /// Entrou na sua transmissão, mas você ainda não assistiu a ela.
+    pub visitor: bool,
 }
 
 #[derive(Default)]
@@ -51,7 +53,7 @@ struct Extra {
 const MAX_TRUSTED: usize = 200;
 
 static EXTRA: LazyLock<Mutex<Extra>> = LazyLock::new(|| Mutex::new(Extra::default()));
-const MAX_RECENT: usize = 8;
+const MAX_RECENT: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
@@ -163,6 +165,7 @@ fn init() {
                             code: r["code"].as_str()?.to_string(),
                             name: r["name"].as_str().unwrap_or("").to_string(),
                             last: r["last"].as_u64().unwrap_or(0),
+                            visitor: r["visitor"].as_bool() == Some(true),
                         })
                     })
                     .take(MAX_RECENT)
@@ -183,7 +186,7 @@ fn save() {
         let recent: Vec<serde_json::Value> = x
             .recent
             .iter()
-            .map(|r| serde_json::json!({ "code": r.code, "name": r.name, "last": r.last }))
+            .map(|r| serde_json::json!({ "code": r.code, "name": r.name, "last": r.last, "visitor": r.visitor }))
             .collect();
         (x.nick.clone(), recent, x.prefs.clone(), trusted, !x.mute_sounds, !x.close_quits, !x.no_replay, x.videos_dir.clone())
     };
@@ -453,10 +456,50 @@ pub fn add_recent(code: &str, name: &str) {
         let old_name = x.recent.iter().find(|r| r.code == code).map(|r| r.name.clone());
         x.recent.retain(|r| r.code != code);
         let name = if name.is_empty() { old_name.unwrap_or_default() } else { name.to_string() };
-        x.recent.insert(0, Recent { code: code.to_string(), name, last: now });
-        x.recent.truncate(MAX_RECENT);
+        x.recent.insert(0, Recent { code: code.to_string(), name, last: now, visitor: false });
+        trim_recent(&mut x.recent);
     }
     save();
+}
+
+/// Lista cheia: sai primeiro quem só visitou você (há mais tempo), depois a sala mais antiga.
+fn trim_recent(list: &mut Vec<Recent>) {
+    while list.len() > MAX_RECENT {
+        let oldest = list.iter().enumerate().filter(|(_, r)| r.visitor).min_by_key(|(_, r)| r.last).map(|(i, _)| i);
+        list.remove(oldest.unwrap_or(list.len() - 1));
+    }
+}
+
+/// Sala a que você assistiu por último (quem só visitou você não conta).
+pub fn last_watched() -> Option<Recent> {
+    recent().into_iter().find(|r| !r.visitor)
+}
+
+/// Alguém entrou na sua transmissão: vira amigo também. `true` = é novo na lista.
+pub fn add_visitor(code: &str, name: &str, avatar: Option<&[u8]>) -> bool {
+    init();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (new, visitor) = put_visitor(&mut EXTRA.lock().unwrap().recent, code, name, now);
+    save();
+    if let (true, Some(png)) = (visitor, avatar) {
+        save_recent_avatar(code, png);
+    }
+    new
+}
+
+/// (é novo na lista, só visitou). O código vem do espectador, sem prova de que é dele: de quem você já
+/// assistiu (identidade conferida na conexão), o nome e a foto não são trocados.
+fn put_visitor(list: &mut Vec<Recent>, code: &str, name: &str, now: u64) -> (bool, bool) {
+    if let Some(r) = list.iter_mut().find(|r| r.code == code) {
+        r.last = now;
+        if r.visitor && !name.is_empty() {
+            r.name = name.to_string();
+        }
+        return (false, r.visitor);
+    }
+    list.insert(0, Recent { code: code.to_string(), name: name.to_string(), last: now, visitor: true });
+    trim_recent(list);
+    (list.iter().any(|r| r.code == code), true)
 }
 
 pub fn remove_recent(code: &str) {
@@ -486,4 +529,36 @@ pub fn save_recent_avatar(code: &str, png: &[u8]) {
 pub fn recent_avatar(code: &str) -> Option<std::sync::Arc<Vec<u8>>> {
     let png = std::fs::read(recent_avatar_path(code)).ok()?;
     crate::avatar::valid(&png).then(|| std::sync::Arc::new(png))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn friend(code: &str, last: u64, visitor: bool) -> Recent {
+        Recent { code: code.into(), name: code.to_lowercase(), last, visitor }
+    }
+
+    #[test]
+    fn quem_entra_na_transmissao_vira_amigo() {
+        let mut l = vec![friend("AAA222", 5, false)];
+        assert_eq!(put_visitor(&mut l, "BBB333", "isaa", 10), (true, true));
+        assert_eq!(put_visitor(&mut l, "BBB333", "isa nova", 20), (false, true));
+        assert_eq!((l.len(), l[0].name.as_str(), l[0].last), (2, "isa nova", 20));
+        // De quem você já assistiu, um visitante não troca o nome.
+        assert_eq!(put_visitor(&mut l, "AAA222", "impostor", 30), (false, false));
+        assert_eq!((l[1].name.as_str(), l[1].last, l[1].visitor), ("aaa222", 30, false));
+    }
+
+    #[test]
+    fn lista_cheia_tira_primeiro_os_visitantes() {
+        let mut l: Vec<Recent> = (0..MAX_RECENT as u64).map(|i| friend(&format!("W{i}"), i, i == 3 || i == 7)).collect();
+        assert!(put_visitor(&mut l, "NOVO22", "n", 99).0);
+        assert_eq!(l.len(), MAX_RECENT);
+        assert!(!l.iter().any(|r| r.code == "W3") && l.iter().any(|r| r.code == "W7"));
+        // Só com quem você assistiu: visitante novo não tira ninguém.
+        let mut l: Vec<Recent> = (0..MAX_RECENT as u64).map(|i| friend(&format!("W{i}"), i, false)).collect();
+        assert_eq!(put_visitor(&mut l, "NOVO22", "n", 99), (false, true));
+        assert!(l.len() == MAX_RECENT && l.iter().all(|r| !r.visitor));
+    }
 }
