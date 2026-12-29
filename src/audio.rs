@@ -60,7 +60,7 @@ impl AudioSel {
 }
 
 /// Fonte de áudio já resolvida (o host decide a partir de `AudioSel` e da fonte de vídeo).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CaptureSource {
     /// Loopback de uma saída (None = padrão).
     Output(Option<String>),
@@ -189,12 +189,51 @@ fn push_queue(q: &Queue, samples: &[f32]) {
 /// Captura em andamento: ao ser descartada, para todas as fontes e o mixer.
 pub struct CapturePipeline {
     stop: Arc<AtomicBool>,
+    main: MainSource,
     _streams: Vec<AudioHandle>,
+}
+
+/// A fonte principal de uma captura em andamento, que pode ser trocada sem parar o áudio.
+#[derive(Clone)]
+pub struct MainSource {
+    q: Queue,
+    /// Para só a fonte principal atual.
+    stop: Arc<Mutex<Arc<AtomicBool>>>,
+    /// A captura inteira acabou.
+    ended: Arc<AtomicBool>,
+}
+
+impl MainSource {
+    /// Passa a capturar outro programa. Bloqueia até o Windows responder (até alguns segundos).
+    pub fn retarget(&self, src: &CaptureSource) -> Result<()> {
+        if !matches!(src, CaptureSource::ProcessOnly(_) | CaptureSource::ProcessExcept(_)) {
+            bail!("fonte de áudio não suportada na troca");
+        }
+        let mut cur = self.stop.lock().unwrap();
+        cur.store(true, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        start_source(src, self.q.clone(), stop.clone())?;
+        *cur = stop;
+        if self.ended.load(Ordering::Relaxed) {
+            cur.store(true, Ordering::Relaxed); // a transmissão acabou durante a troca
+        }
+        Ok(())
+    }
+}
+
+impl CapturePipeline {
+    pub fn main_source(&self) -> MainSource {
+        self.main.clone()
+    }
 }
 
 impl Drop for CapturePipeline {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Se uma troca estiver em andamento, ela mesma vê que acabou e para a fonte nova.
+        if let Ok(s) = self.main.stop.try_lock() {
+            s.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -289,9 +328,11 @@ pub fn start_capture(
     let mut queues: Vec<(Queue, f32)> = Vec::new();
 
     let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
-    if let Some(h) = start_source(&main, q.clone(), stop.clone())? {
+    let main_stop = Arc::new(AtomicBool::new(false));
+    if let Some(h) = start_source(&main, q.clone(), main_stop.clone())? {
         streams.push(h);
     }
+    let main = MainSource { q: q.clone(), stop: Arc::new(Mutex::new(main_stop)), ended: stop.clone() };
     queues.push((q, 1.0));
 
     if let Some((dev, gain)) = mic {
@@ -315,7 +356,7 @@ pub fn start_capture(
         None
     };
     std::thread::spawn(move || mixer(queues, tx, stop2, encoder));
-    Ok((CapturePipeline { stop, _streams: streams }, MIX_RATE, MIX_CH))
+    Ok((CapturePipeline { stop, main, _streams: streams }, MIX_RATE, MIX_CH))
 }
 
 /// Soma as fontes num relógio próprio (10 ms por pacote). Cada fonte só entra depois de juntar

@@ -262,6 +262,39 @@ pub fn follow_enabled() -> bool {
     FOLLOW.load(Ordering::Relaxed)
 }
 
+/// Com "áudio do aplicativo": o som acompanha a janela transmitida (o jogo que o launcher abriu, ou outra
+/// fonte escolhida durante a transmissão). Nunca termina.
+async fn audio_follow(current_source: &Mutex<Source>, main: Option<(audio::MainSource, audio::CaptureSource)>) {
+    let Some((main, mut current)) = main else { return std::future::pending().await };
+    let mut failed = false;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let src = current_source.lock().unwrap().clone();
+        // Janela fechada: mantém como está até a transmissão trocar de fonte.
+        if matches!(&src, Source::Window { hwnd, .. } if sources::window_pid(*hwnd).is_none()) {
+            continue;
+        }
+        let (m, before) = (main.clone(), current.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            let (want, desc) = resolve_audio_sel(&audio::AudioSel::GameWindow, &src);
+            (want != before).then(|| m.retarget(&want).map(|_| (want, desc)))
+        })
+        .await;
+        match r {
+            Ok(Some(Ok((want, desc)))) => {
+                log(crate::tr!("Áudio: {desc}", "Audio: {desc}"));
+                current = want;
+                failed = false;
+            }
+            Ok(Some(Err(e))) if !failed => {
+                log(crate::tr!("[áudio] não foi possível trocar o som: {e:#}", "[audio] could not switch the sound: {e:#}"));
+                failed = true; // tenta de novo a cada segundo, sem repetir a mensagem
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Acompanha o launcher transmitido e troca a fonte para o jogo (e de volta). Nunca termina.
 async fn follow_game(current_source: &Mutex<Source>, cap_tx: &watch::Sender<Capture>, gfx: bool) {
     let mut seen_gen = u64::MAX;
@@ -815,15 +848,13 @@ pub fn resolve_audio_sel(sel: &audio::AudioSel, source: &Source) -> (audio::Capt
     match sel {
         AudioSel::GameWindow => match source {
             Source::Window { hwnd, title } => match sources::window_pid(*hwnd) {
-                Some(pid) if follow_enabled() => {
-                    // Seguir o jogo: o som do launcher e do jogo que ele abrir (o jogo é "filho" da
-                    // mesma família de processos, e a captura inclui os filhos).
-                    let root = crate::follow::family_root(pid, &crate::procaudio::processes());
-                    (
-                        CaptureSource::ProcessOnly(root),
-                        crate::tr!("somente o áudio de \"{title}\" e do jogo que ele abrir", "only the audio of \"{title}\" and the game it opens"),
-                    )
-                }
+                // Sempre o programa dono da janela. Capturar a partir de quem o abriu (para pegar launcher e
+                // jogo juntos) não funciona com a Steam: o Windows entrega só silêncio. Quando a
+                // transmissão passa do launcher para o jogo, o som vai junto (`audio_follow`).
+                Some(pid) if follow_enabled() => (
+                    CaptureSource::ProcessOnly(pid),
+                    crate::tr!("somente o áudio de \"{title}\" e do jogo que ele abrir", "only the audio of \"{title}\" and the game it opens"),
+                ),
                 Some(pid) => (CaptureSource::ProcessOnly(pid), crate::tr!("somente o áudio de \"{title}\"", "only the audio of \"{title}\"")),
                 None => except_discord(),
             },
@@ -1502,13 +1533,19 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     crate::audio::MUTE.store(false, Ordering::Relaxed);
 
     let mut _audio_handle = None;
+    let mut audio_main = None;
     let audio_fmt = if !o.audio {
         None
     } else {
         let (src, desc) = resolve_audio(&o);
         let mic = o.mic.clone().map(|d| (d, 1.0));
-        let started = match audio::start_capture(atx.clone(), src, mic.clone(), true) {
-            Ok(v) => Ok(v),
+        let started = match audio::start_capture(atx.clone(), src.clone(), mic.clone(), true) {
+            Ok(v) => {
+                if matches!(o.audio_device, audio::AudioSel::GameWindow) {
+                    audio_main = Some((v.0.main_source(), src));
+                }
+                Ok(v)
+            }
             Err(e) => {
                 // Captura por processo indisponível (Windows antigo?): cai para o som do PC todo.
                 log(crate::tr!("Áudio: captura por aplicativo indisponível ({e:#}); usando todo o áudio do sistema.", "Audio: per-application capture unavailable ({e:#}); using all system audio."));
@@ -1678,6 +1715,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     set_live_source(&o.source);
     let tracker = track_window(&current_source, &cap_tx, gfx);
     let follower = follow_game(&current_source, &cap_tx, gfx);
+    let audio_follower = audio_follow(&current_source, audio_main);
     // Troca de monitor/janela durante a transmissão: o encoder reinicia com a nova fonte e os
     // espectadores continuam conectados (retomam no próximo keyframe).
     let (switch_tx, mut switch_rx) = tokio::sync::mpsc::unbounded_channel::<Source>();
@@ -1839,6 +1877,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
         _ = accept => Ok(()),
         _ = stats => Ok(()),
         _ = chat_log => Ok(()),
+        _ = audio_follower => Ok(()),
         _ = controller => Ok(()),
         _ = renew => Ok(()),
         _ = stop => Ok(()),
