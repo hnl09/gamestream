@@ -214,7 +214,7 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         return TRUE;
     }
     let title = String::from_utf16_lossy(&buf[..n as usize]);
-    // O próprio GameStream (janela, pré-visualização, câmeras): transmitir isso faria efeito espelho.
+    // O próprio GameStream (janela, pré-visualização): transmitir isso faria efeito espelho.
     if title == "GameStream" || title == "Program Manager" || title.starts_with("GameStream - ") || title.starts_with("📷 ") {
         return TRUE;
     }

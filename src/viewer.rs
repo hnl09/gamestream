@@ -61,6 +61,35 @@ fn overlay_script() -> Option<PathBuf> {
     Some(p)
 }
 
+/// Fontes dos controles (as mesmas do app: Inter e os ícones Phosphor), numa pasta só delas.
+fn overlay_fonts() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("gamestream-fonts-{}", env!("CARGO_PKG_VERSION")));
+    std::fs::create_dir_all(&dir).ok()?;
+    let fonts: [(&str, &[u8]); 3] = [
+        ("Inter-Regular.ttf", include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+        ("Inter-SemiBold.ttf", include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+        ("Phosphor.ttf", egui_phosphor::Variant::Regular.font_bytes()),
+    ];
+    for (name, data) in fonts {
+        let p = dir.join(name);
+        if std::fs::metadata(&p).map(|m| m.len()).ok() != Some(data.len() as u64) {
+            std::fs::write(&p, data).ok()?;
+        }
+    }
+    Some(dir)
+}
+
+/// Comando que passa o tema do app para os controles do vídeo, se ele mudou desde `last`.
+pub fn theme_cmd(last: &mut String) -> Option<String> {
+    let t = crate::gui::overlay_theme();
+    if t == *last {
+        return None;
+    }
+    let cmd = format!(r#"{{"command":["set_property","user-data/gs/theme","{t}"]}}"#);
+    *last = t;
+    Some(cmd)
+}
+
 /// Argumentos do mpv em modo baixa latência lendo HEVC do stdin.
 /// `mode` = "viewer" (com controles de som) ou "preview" (prévia do host, sem som).
 pub fn mpv_args(mode: &str, title: &str, ipc: Option<&str>) -> Vec<String> {
@@ -90,7 +119,10 @@ pub fn mpv_args(mode: &str, title: &str, ipc: Option<&str>) -> Vec<String> {
     if let Some(p) = overlay_script() {
         a.push(format!("--script={}", p.display()));
         let lang = if crate::settings::is_en() { "en" } else { "pt" };
-        a.push(format!("--script-opts=gs-mode={mode},gs-lang={lang}"));
+        a.push(format!("--script-opts=gs-mode={mode},gs-lang={lang},gs-theme={}", crate::gui::overlay_theme()));
+        if let Some(d) = overlay_fonts() {
+            a.push(format!("--osd-fonts-dir={}", d.display()));
+        }
     }
     if let Some(pipe) = ipc {
         a.push(format!("--input-ipc-server={pipe}"));
@@ -123,7 +155,6 @@ pub enum OverlayEv {
 enum Outgoing {
     Chat(String),
     React(String),
-    Camera(Option<String>),
     Draw(Vec<(f32, f32)>),
     /// Aplicar o ajuste de imagem no player (local, não vai para o transmissor).
     ApplyImage,
@@ -152,15 +183,6 @@ fn out(m: Outgoing) {
     if let Some(tx) = OUT.lock().unwrap().as_ref() {
         let _ = tx.send(m);
     }
-}
-
-/// Câmera que este espectador quer ligada (sobrevive às reconexões). Some("") = a primeira.
-static WANT_CAM: std::sync::LazyLock<Mutex<Option<String>>> = std::sync::LazyLock::new(|| Mutex::new(None));
-
-/// Liga (Some(câmera)) ou desliga (None) a sua câmera na transmissão que você está assistindo.
-pub fn set_camera(device: Option<String>) {
-    *WANT_CAM.lock().unwrap() = device.clone();
-    out(Outgoing::Camera(device));
 }
 
 /// Envia uma mensagem no chat da transmissão que você está assistindo.
@@ -324,7 +346,19 @@ pub async fn overlay_bridge(
             }
         }
     });
-    while let Some(cmd) = osd_rx.recv().await {
+    let mut theme = String::new();
+    let mut every = tokio::time::interval(Duration::from_millis(300));
+    loop {
+        let cmd = tokio::select! {
+            c = osd_rx.recv() => match c {
+                Some(c) => c,
+                None => break,
+            },
+            _ = every.tick() => match theme_cmd(&mut theme) {
+                Some(c) => c,
+                None => continue,
+            },
+        };
         if wr.write_all(format!("{cmd}\n").as_bytes()).await.is_err() {
             break;
         }
@@ -926,12 +960,6 @@ async fn run_session(
     }
     let _reader_guard = AbortOnDrop(reader_task);
 
-    // Sua câmera (religa sozinha depois de uma reconexão).
-    let mut own_cam = AbortOnDrop(None);
-    if let Some(dev) = WANT_CAM.lock().unwrap().clone() {
-        own_cam.0 = Some(tokio::spawn(own_camera(conn.clone(), dev)));
-    }
-
     let mut pending_out: Vec<serde_json::Value> = Vec::new();
 
     let result = loop {
@@ -1071,7 +1099,7 @@ async fn run_session(
                                                     id: m["id"].as_str().unwrap_or("").chars().take(16).collect(),
                                                     name: crate::control::clean_name(m["name"].as_str().unwrap_or("")),
                                                     host: m["host"].as_bool() == Some(true),
-                                                    cam: m["cam"].as_bool() == Some(true),
+
                                                 })
                                                 .collect()
                                         })
@@ -1137,16 +1165,6 @@ async fn run_session(
                                 serde_json::json!({ "t": "draw", "pts": pts })
                             }
                             Outgoing::React(r) => serde_json::json!({ "t": "react", "r": r }),
-                            Outgoing::Camera(dev) => {
-                                if let Some(h) = own_cam.0.take() {
-                                    h.abort();
-                                    state::view(|s| s.cam_on = false);
-                                }
-                                if let Some(dev) = dev {
-                                    own_cam.0 = Some(tokio::spawn(own_camera(conn.clone(), dev)));
-                                }
-                                continue;
-                            }
                         };
                         if ctl_send.is_none() {
                             log(crate::i18n::t("O transmissor usa uma versão sem chat. Peça para ele atualizar o GameStream."));
@@ -1233,44 +1251,10 @@ async fn run_session(
                 });
             }
             net::STREAM_CAM => {
-                // Câmera de outra pessoa: [tamanho do id][id] e depois o vídeo.
-                let mut n = [0u8; 1];
-                if st.read_exact(&mut n).await.is_err() {
-                    continue;
-                }
-                let mut id = vec![0u8; n[0] as usize];
-                if st.read_exact(&mut id).await.is_err() {
-                    continue;
-                }
-                let id = String::from_utf8_lossy(&id).to_string();
-                if !crate::settings::show_cams() {
-                    continue;
-                }
+                // Câmera de alguém numa versão antiga (até a v0.9.23): lê e descarta (largar o canal
+                // poderia parecer um erro para o transmissor).
                 tokio::spawn(async move {
-                    // A câmera pode chegar antes da lista da sala (quem acabou de entrar): espera o nome.
-                    let mut name = String::new();
-                    for _ in 0..30 {
-                        if let Some(n) = state::view(|s| s.roster.iter().find(|m| m.id == id).map(|m| m.name.clone())) {
-                            name = n;
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    if name.is_empty() {
-                        name = "?".into();
-                    }
-                    // Continua recebendo mesmo com o vídeo desativado (só para você), para poder
-                    // mostrar de novo na hora pelo card "📷 Câmera".
-                    let mut view = crate::cam::CamView::new(&name);
-                    let mut announced = false;
-                    let mut buf = Vec::new();
-                    while let Ok(true) = net::read_msg(&mut st, &mut buf).await {
-                        view.feed(&buf, crate::cam::has_sps(&buf)).await;
-                        if view.showing() && !announced {
-                            announced = true;
-                            log(crate::tr!("[câmera] mostrando a câmera de {name}.", "[camera] showing {name}'s camera."));
-                        }
-                    }
+                    let _ = tokio::io::copy(&mut st, &mut tokio::io::sink()).await;
                 });
             }
             net::STREAM_STATS => {
@@ -1360,59 +1344,6 @@ async fn run_session(
     };
     tasks.abort_all();
     result
-}
-
-/// Sua câmera: captura, envia ao transmissor e mostra para você (espelho).
-async fn own_camera(conn: quinn::Connection, device: String) {
-    let r = async {
-        let ffmpeg = match crate::updater::ffmpeg_present() {
-            Some(f) => f,
-            None => {
-                log(crate::i18n::t("Baixando o FFmpeg (~90 MB) para a câmera. Isso acontece só uma vez."));
-                tokio::task::spawn_blocking(crate::updater::ensure_ffmpeg).await??
-            }
-        };
-        let device = if device.is_empty() {
-            let f = ffmpeg.clone();
-            tokio::task::spawn_blocking(move || crate::cam::list(&f)).await?.into_iter().next().context(crate::i18n::t("nenhuma câmera encontrada"))?
-        } else {
-            device
-        };
-        let mut child = crate::cam::spawn_capture(&ffmpeg, &device)?;
-        let mut s = conn.open_uni().await?;
-        s.write_all(&[net::STREAM_CAM]).await?;
-        let me = crate::settings::nick();
-        let mut mirror = crate::cam::CamView::new(&me);
-        state::view(|v| {
-            v.cam_on = true;
-            v.cam_error = None;
-        });
-        log(crate::tr!("[câmera] sua câmera está ligada ({device}).", "[camera] your camera is on ({device})."));
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut got = false;
-        while let Some(n) = crate::cam::read_chunk(&mut child, &mut buf).await {
-            got = true;
-            s.write_all(&net::frame(&buf[..n])).await?;
-            // Espelho: fechar/desativar só esconde para você; a câmera continua para os outros.
-            mirror.feed(&buf[..n], crate::cam::has_sps(&buf[..n])).await;
-        }
-        let _ = s.finish();
-        if !got {
-            anyhow::bail!("{}", crate::i18n::t("a câmera não respondeu (pode estar em uso por outro programa)"));
-        }
-        anyhow::Ok(())
-    }
-    .await;
-    state::view(|v| {
-        v.cam_on = false;
-        if let Err(e) = &r {
-            v.cam_error = Some(format!("{e:#}"));
-        }
-    });
-    match r {
-        Ok(()) => log(crate::i18n::t("[câmera] sua câmera foi desligada.")),
-        Err(e) => log(crate::tr!("[câmera] {e:#}", "[camera] {e:#}")),
-    }
 }
 
 /// Conta frames num pedaço de HEVC: cada NAL de vídeo com first_slice_segment_in_pic_flag começa um frame.
@@ -1513,7 +1444,13 @@ async fn mpv_control(
 
     // Escritor: mudanças feitas no app → mpv.
     let mut last_stats = String::new();
+    let mut theme = String::new();
     loop {
+        if let Some(cmd) = theme_cmd(&mut theme) {
+            if wr.write_all(format!("{cmd}\n").as_bytes()).await.is_err() {
+                return std::future::pending().await;
+            }
+        }
         while let Ok(cmd) = osd_rx.try_recv() {
             if wr.write_all(format!("{cmd}\n").as_bytes()).await.is_err() {
                 return std::future::pending().await;

@@ -4,8 +4,6 @@
 mod activity;
 mod audio;
 mod avatar;
-mod cam;
-mod camgrid;
 mod clip;
 mod control;
 mod follow;
@@ -360,10 +358,6 @@ fn cli() -> Result<()> {
                             Some(k) => host::kick(&k),
                             None => state::log(crate::tr!("nenhum espectador \"{who}\"", "no viewer \"{who}\"")),
                         }
-                    } else if code == "cam on" {
-                        host::set_camera(Some(String::new()));
-                    } else if code == "cam off" {
-                        host::set_camera(None);
                     } else if let Some(t) = code.strip_prefix("title") {
                         // Título que aparece no aviso para os amigos ("title" sozinho apaga).
                         activity::set_title(t.trim());
@@ -380,10 +374,6 @@ fn cli() -> Result<()> {
                         host::toggle_record();
                     } else if code == "replay" {
                         host::save_replay();
-                    } else if let Some(n) = code.strip_prefix("cam hide ") {
-                        cam::hide(n.trim());
-                    } else if let Some(n) = code.strip_prefix("cam show ") {
-                        cam::unhide(n.trim());
                     } else if code == "stop" {
                         host::request_stop();
                     } else if let Some(t) = code.strip_prefix("window ") {
@@ -420,14 +410,6 @@ fn cli() -> Result<()> {
                         viewer::send_react(r.trim());
                     } else if cmd == "clip" {
                         clip::save();
-                    } else if cmd == "cam on" {
-                        viewer::set_camera(Some(String::new()));
-                    } else if cmd == "cam off" {
-                        viewer::set_camera(None);
-                    } else if let Some(n) = cmd.strip_prefix("cam hide ") {
-                        cam::hide(n.trim());
-                    } else if let Some(n) = cmd.strip_prefix("cam show ") {
-                        cam::unhide(n.trim());
                     }
                     line.clear();
                 }

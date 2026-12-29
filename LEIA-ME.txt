@@ -84,8 +84,9 @@ ASSISTIR
      vivo). O vídeo é exibido em uma janela própria;
      feche essa janela (ou clique em "Sair da sala") para sair.
   3. Controles na janela de vídeo:
-       - Mover o mouse: exibe o painel no canto inferior direito (silenciar,
-         volume, zoom e tela cheia).
+       - Mover o mouse: exibe a barra de controles embaixo do vídeo (som,
+         zoom, reações, chat, clipe, estatísticas e tela cheia), nas cores do
+         tema escolhido. Passe o mouse num ícone para ver o nome e o atalho.
        - Roda do mouse: zoom a partir da posição do cursor (para cima amplia,
          para baixo reduz).
        - Arrastar: com zoom ativo, desloca a imagem.
@@ -93,8 +94,8 @@ ASSISTIR
        - Duplo clique ou F: tela cheia.
        - M: silenciar.  9 / 0: diminuir / aumentar o volume.
        - Estatísticas (ping, FPS, perda de pacotes e taxa recebida) são
-         exibidas acima do painel. A tecla I (ou o botão "i") as fixa no
-         canto da tela.
+         exibidas no canto superior direito. A tecla I (ou o ícone do
+         gráfico) as fixa ali.
        - Enter: escrever no chat. Teclas 1 a 6: reações (👍 😂 🔥 ❤ 😮 GG).
        - Botão direito: aponta um lugar do vídeo para todos (some em ~1 s).
          Mensagens e reações aparecem para todos, em cima do vídeo.
@@ -103,19 +104,13 @@ ASSISTIR
   4. Seu perfil (nome e foto): clique no seu nome no topo do aplicativo.
      Nome com até 24 caracteres (emojis permitidos); foto PNG, JPG, WebP ou
      GIF de até 8 MB. A foto fica no seu PC e vai direto para a sala.
-  5. Clipe: Ctrl+F10 (ou o botão "Clipe" no painel do vídeo) salva em MP4 os
+  5. Clipe: Ctrl+F10 (ou o botão da tesoura no vídeo) salva em MP4 os
      últimos 30 segundos do que você está assistindo, com som. O vídeo vai
      para Gravações. Na primeira vez, baixa o FFmpeg (~90 MB) se precisar.
      Para desligar: Assistir > "⋯" > Ajustes > "Guardar os últimos 30 segundos".
-  6. Câmera (opcional): no card "📷 Câmera", escolha a câmera e clique em
-     "Ligar minha câmera". As câmeras de todos aparecem em janelinhas no
-     canto da tela. Arraste para mover (elas se encaixam sem ficar uma por
-     cima da outra) e use a roda do mouse para mudar o tamanho. Botão
-     direito > "Desativar vídeo" esconde a câmera daquela pessoa só para
-     você; para ver de novo, clique em "Mostrar" no card da câmera.
-  7. Link de um clique: quem transmite clica em "🔗 Copiar link" (ao lado do
+  6. Link de um clique: quem transmite clica em "🔗 Copiar link" (ao lado do
      código da sala) e manda no Discord; quem clica entra direto na sala.
-  8. Durante a transmissão (card "Privacidade, gravação e replay"):
+  7. Durante a transmissão (card "Privacidade, gravação e replay"):
        - Modo privacidade (Ctrl+F9, funciona dentro do jogo): quem assiste vê
          "Volto já" no lugar da sua tela, sem som, até você apertar de novo.
        - Gravar: salva em MP4 o que os espectadores recebem, sem pesar mais na
@@ -125,7 +120,7 @@ ASSISTIR
      Quem assiste pode desenhar: segure o botão direito e arraste na janela do
      vídeo (um clique simples aponta). Se a conexão de alguém for mais fraca
      que a dos outros, só essa pessoa recebe uma versão mais leve (720p).
-  9. Fechar a janela deixa o GameStream na bandeja (perto do relógio); para
+  8. Fechar a janela deixa o GameStream na bandeja (perto do relógio); para
      sair, clique com o botão direito no ícone e em "Sair". O GameStream
      inicia com o Windows, só na bandeja (dá para desligar em Ajustes).
      Quando alguém da sua lista de amigos começa a transmitir, você é
@@ -135,7 +130,7 @@ ASSISTIR
      Também dá para desligar em Ajustes. Transmitindo, o botão "Chamar
      amigos" avisa de novo quem já te assistiu (no máximo a cada 4 min).
      Na lista de amigos, "● Online" mostra quem está com o GameStream aberto.
-  10. Se a conexão cair, o aplicativo reconecta sozinho (até 3 minutos) na
+  9. Se a conexão cair, o aplicativo reconecta sozinho (até 3 minutos) na
      mesma janela de vídeo. As salas em que você entrou ficam na
      lista de amigos para entrar de novo com um clique.
      "Áudio recebido" (em Assistir > "⋯" > Conexão) mostra se o som

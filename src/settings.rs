@@ -34,8 +34,6 @@ struct Extra {
     trusted: Vec<(String, String)>,
     /// Sons de aviso desligados.
     mute_sounds: bool,
-    /// Não mostrar as câmeras dos outros.
-    hide_cams: bool,
     /// Fechar a janela encerra o app (em vez de ficar na bandeja, perto do relógio).
     close_quits: bool,
     /// Replay instantâneo desligado (por padrão guarda os últimos 30 s enquanto transmite).
@@ -141,7 +139,6 @@ fn init() {
         x.nick = crate::control::clean_name(saved["nick"].as_str().unwrap_or(""));
         x.prefs = saved["prefs"].clone();
         x.mute_sounds = saved["sounds"].as_bool() == Some(false);
-        x.hide_cams = saved["show_cams"].as_bool() == Some(false);
         x.close_quits = saved["close_to_tray"].as_bool() == Some(false);
         x.no_replay = saved["replay"].as_bool() == Some(false);
         x.videos_dir = saved["videos_dir"].as_str().unwrap_or("").to_string();
@@ -180,7 +177,7 @@ fn save() {
         let x = EXTRA.lock().unwrap();
         (!x.no_notify_live, x.autostart_default, x.opengl_ui)
     };
-    let (nick, recent, prefs, trusted, sounds, show_cams, to_tray, replay, videos_dir) = {
+    let (nick, recent, prefs, trusted, sounds, to_tray, replay, videos_dir) = {
         let x = EXTRA.lock().unwrap();
         let trusted: Vec<serde_json::Value> = x.trusted.iter().map(|(k, n)| serde_json::json!({ "k": k, "name": n })).collect();
         let recent: Vec<serde_json::Value> = x
@@ -188,7 +185,7 @@ fn save() {
             .iter()
             .map(|r| serde_json::json!({ "code": r.code, "name": r.name, "last": r.last }))
             .collect();
-        (x.nick.clone(), recent, x.prefs.clone(), trusted, !x.mute_sounds, !x.hide_cams, !x.close_quits, !x.no_replay, x.videos_dir.clone())
+        (x.nick.clone(), recent, x.prefs.clone(), trusted, !x.mute_sounds, !x.close_quits, !x.no_replay, x.videos_dir.clone())
     };
     let v = serde_json::json!({
         "lang": if is_en() { "en" } else { "pt" },
@@ -198,7 +195,6 @@ fn save() {
         "prefs": prefs,
         "trusted": trusted,
         "sounds": sounds,
-        "show_cams": show_cams,
         "close_to_tray": to_tray,
         "replay": replay,
         "videos_dir": videos_dir,
@@ -262,18 +258,6 @@ pub fn set_nick(n: &str) {
         }
         x.nick = n;
     }
-    save();
-}
-
-/// Mostrar as câmeras dos outros (padrão: sim).
-pub fn show_cams() -> bool {
-    init();
-    !EXTRA.lock().unwrap().hide_cams
-}
-
-pub fn set_show_cams(on: bool) {
-    init();
-    EXTRA.lock().unwrap().hide_cams = !on;
     save();
 }
 

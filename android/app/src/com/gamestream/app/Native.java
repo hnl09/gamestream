@@ -19,9 +19,6 @@ final class Native {
     /** Próximo pacote Opus (espera até 100 ms). */
     static native int pollAudio(long h, byte[] buf);
 
-    /** Próximo quadro de câmera (H.264): meta = {0, chave, slot}. */
-    static native int pollCam(long h, byte[] buf, long[] meta);
-
     /** Código da sala (sem hífen) de um código, link ou convite; "" se não der para saber. */
     static native String roomCode(String target);
 

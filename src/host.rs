@@ -68,7 +68,7 @@ fn roster_json() -> serde_json::Value {
         .lock()
         .unwrap()
         .iter()
-        .map(|e| serde_json::json!({ "id": e.m.id, "name": e.m.name, "host": e.m.host, "cam": e.m.cam }))
+        .map(|e| serde_json::json!({ "id": e.m.id, "name": e.m.name, "host": e.m.host }))
         .collect();
     serde_json::json!({ "t": "roster", "list": list })
 }
@@ -94,166 +94,6 @@ struct Slot {
     trust: Option<String>,
     name: String,
     token: String,
-}
-
-// ---------- câmeras ----------
-
-/// Pedaço do vídeo de uma câmera (H.264); `key` = começa um quadro-chave.
-#[derive(Clone)]
-struct CamChunk {
-    data: Bytes,
-    key: bool,
-}
-
-/// Câmeras ligadas agora (id de quem é -> canal com o vídeo) e aviso de câmera nova.
-static CAMHUB: std::sync::LazyLock<Mutex<HashMap<String, broadcast::Sender<CamChunk>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-static CAM_EVENTS: std::sync::LazyLock<Mutex<Option<broadcast::Sender<String>>>> = std::sync::LazyLock::new(|| Mutex::new(None));
-/// Câmera do transmissor: pedido de parar a atual. FFmpeg e runtime da transmissão atual.
-static HOST_CAM: std::sync::LazyLock<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> = std::sync::LazyLock::new(|| Mutex::new(None));
-static RUNTIME: std::sync::LazyLock<Mutex<Option<(tokio::runtime::Handle, String)>>> = std::sync::LazyLock::new(|| Mutex::new(None));
-
-fn member_name(id: &str) -> String {
-    MEMBERS.lock().unwrap().iter().find(|e| e.m.id == id).map(|e| e.m.name.clone()).unwrap_or_default()
-}
-
-/// Uma câmera começou: cria o canal, marca na lista da sala e avisa quem repassa/mostra.
-fn cam_start(id: &str) -> broadcast::Sender<CamChunk> {
-    let (tx, _) = broadcast::channel(128);
-    CAMHUB.lock().unwrap().insert(id.to_string(), tx.clone());
-    if let Some(e) = MEMBERS.lock().unwrap().iter_mut().find(|e| e.m.id == id) {
-        e.m.cam = true;
-    }
-    publish_roster();
-    if let Some(ev) = CAM_EVENTS.lock().unwrap().as_ref() {
-        let _ = ev.send(id.to_string());
-    }
-    tx
-}
-
-/// Uma câmera parou (os que repassam/mostram terminam quando o canal fecha).
-fn cam_end(id: &str) {
-    CAMHUB.lock().unwrap().remove(id);
-    if let Some(e) = MEMBERS.lock().unwrap().iter_mut().find(|e| e.m.id == id) {
-        e.m.cam = false;
-    }
-    publish_roster();
-}
-
-/// Liga (Some(câmera); vazio = a primeira) ou desliga (None) a câmera de quem transmite.
-pub fn set_camera(device: Option<String>) {
-    if let Some(stop) = HOST_CAM.lock().unwrap().take() {
-        let _ = stop.send(());
-    }
-    let Some(device) = device else { return };
-    let Some((rt, ffmpeg)) = RUNTIME.lock().unwrap().clone() else {
-        state::host(|h| h.cam_error = Some(crate::i18n::t("inicie a transmissão para ligar a câmera").into()));
-        return;
-    };
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    *HOST_CAM.lock().unwrap() = Some(tx);
-    rt.spawn(host_cam(ffmpeg, device, rx));
-}
-
-async fn host_cam(ffmpeg: String, device: String, mut stop: tokio::sync::oneshot::Receiver<()>) {
-    let device = if device.is_empty() {
-        let f = ffmpeg.clone();
-        tokio::task::spawn_blocking(move || crate::cam::list(&f)).await.ok().and_then(|l| l.into_iter().next()).unwrap_or_default()
-    } else {
-        device
-    };
-    if device.is_empty() {
-        state::host(|h| h.cam_error = Some(crate::i18n::t("nenhuma câmera encontrada").into()));
-        return;
-    }
-    let mut child = match crate::cam::spawn_capture(&ffmpeg, &device) {
-        Ok(c) => c,
-        Err(e) => {
-            state::host(|h| h.cam_error = Some(format!("{e:#}")));
-            return;
-        }
-    };
-    state::host(|h| {
-        h.cam_on = true;
-        h.cam_error = None;
-    });
-    log(crate::tr!("[câmera] sua câmera está ligada ({device}).", "[camera] your camera is on ({device})."));
-    let tx = cam_start("h");
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut got = false;
-    loop {
-        tokio::select! {
-            n = crate::cam::read_chunk(&mut child, &mut buf) => match n {
-                Some(n) => {
-                    got = true;
-                    let _ = tx.send(CamChunk { data: Bytes::copy_from_slice(&buf[..n]), key: crate::cam::has_sps(&buf[..n]) });
-                }
-                None => break,
-            },
-            _ = &mut stop => break,
-        }
-    }
-    drop(tx);
-    cam_end("h");
-    let _ = child.kill().await;
-    state::host(|h| {
-        h.cam_on = false;
-        if !got {
-            h.cam_error = Some(crate::i18n::t("a câmera não respondeu (pode estar em uso por outro programa)").into());
-        }
-    });
-    log(crate::i18n::t("[câmera] sua câmera foi desligada."));
-}
-
-/// Mostra no PC do transmissor as câmeras ligadas (inclusive a dele, como espelho).
-async fn show_cams_locally() {
-    let Some(mut ev) = CAM_EVENTS.lock().unwrap().as_ref().map(|e| e.subscribe()) else { return };
-    loop {
-        let id = match ev.recv().await {
-            Ok(id) => id,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return,
-        };
-        if id != "h" && !crate::settings::show_cams() {
-            continue;
-        }
-        let Some(mut rx) = CAMHUB.lock().unwrap().get(&id).map(|t| t.subscribe()) else { continue };
-        let name = if id == "h" { crate::settings::nick() } else { member_name(&id) };
-        tokio::spawn(async move {
-            let mut view = crate::cam::CamView::new(&name);
-            loop {
-                match rx.recv().await {
-                    Ok(c) => view.feed(&c.data, c.key).await,
-                    Err(broadcast::error::RecvError::Lagged(_)) => view.resync(),
-                    Err(broadcast::error::RecvError::Closed) => return,
-                }
-            }
-        });
-    }
-}
-
-/// Repassa a câmera `id` para um espectador (a partir do próximo quadro-chave).
-async fn forward_cam(conn: quinn::Connection, id: String, mut rx: broadcast::Receiver<CamChunk>) -> Result<()> {
-    let mut s = conn.open_uni().await?;
-    let mut hdr = vec![net::STREAM_CAM, id.len() as u8];
-    hdr.extend_from_slice(id.as_bytes());
-    s.write_all(&hdr).await?;
-    let mut started = false;
-    loop {
-        match rx.recv().await {
-            Ok(c) => {
-                if !started && !c.key {
-                    continue;
-                }
-                started = true;
-                s.write_all(&net::frame(&c.data)).await?;
-            }
-            Err(broadcast::error::RecvError::Lagged(_)) => started = false,
-            Err(broadcast::error::RecvError::Closed) => break,
-        }
-    }
-    let _ = s.finish();
-    Ok(())
 }
 
 /// Pedido de encerrar a transmissão (comando "stop" no terminal).
@@ -1534,10 +1374,10 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
         // Usa o ffmpeg.exe da pasta do GameStream ou do PATH; se não houver, faz o download (uma única vez).
         o.ffmpeg = tokio::task::spawn_blocking(crate::updater::ensure_ffmpeg).await??;
     }
-    // Pré-visualização e câmeras usam o player (mpv): baixa na primeira vez, sem impedir a transmissão.
+    // A pré-visualização usa o player (mpv): baixa na primeira vez, sem impedir a transmissão.
     if !crate::updater::mpv_present() && std::env::var("GAMESTREAM_MPV_ARGS").is_err() {
         if let Ok(Err(e)) = tokio::task::spawn_blocking(crate::updater::ensure_mpv).await {
-            log(crate::tr!("[player] {e:#} (a pré-visualização e as câmeras ficam indisponíveis)", "[player] {e:#} (preview and cameras unavailable)"));
+            log(crate::tr!("[player] {e:#} (a pré-visualização fica indisponível)", "[player] {e:#} (preview unavailable)"));
         }
     }
     let mut gfx = has_gfxcapture(&o.ffmpeg).await;
@@ -1718,16 +1558,9 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     *CHAT.lock().unwrap() = Some(chat_tx.clone());
     let (roster_tx, _) = broadcast::channel::<serde_json::Value>(64);
     *ROSTER.lock().unwrap() = Some(roster_tx);
-    let (cam_ev, _) = broadcast::channel::<String>(32);
-    *CAM_EVENTS.lock().unwrap() = Some(cam_ev);
-    *RUNTIME.lock().unwrap() = Some((tokio::runtime::Handle::current(), o.ffmpeg.clone()));
-    state::host(|h| {
-        h.cam_on = false;
-        h.cam_error = None;
-    });
     let my_avatar = crate::avatar::load();
     *MEMBERS.lock().unwrap() = vec![MemberEntry {
-        m: state::Member { id: "h".into(), name: crate::settings::nick(), host: true, cam: false },
+        m: state::Member { id: "h".into(), name: crate::settings::nick(), host: true },
         avatar: my_avatar.clone(),
     }];
     state::host(|h| {
@@ -1922,7 +1755,6 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
         _ = accept => Ok(()),
         _ = stats => Ok(()),
         _ = chat_log => Ok(()),
-        _ = show_cams_locally() => Ok(()),
         _ = controller => Ok(()),
         _ = renew => Ok(()),
         _ = stop => Ok(()),
@@ -1938,12 +1770,6 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     BANNED.lock().unwrap().clear();
     *CHAT.lock().unwrap() = None;
     *ROSTER.lock().unwrap() = None;
-    if let Some(stop) = HOST_CAM.lock().unwrap().take() {
-        let _ = stop.send(());
-    }
-    *RUNTIME.lock().unwrap() = None;
-    *CAM_EVENTS.lock().unwrap() = None;
-    CAMHUB.lock().unwrap().clear();
     MEMBERS.lock().unwrap().clear();
     TOKENS.lock().unwrap().clear();
     SLOTS.lock().unwrap().clear();
@@ -2080,7 +1906,7 @@ async fn handle_viewer(
     TOKENS.lock().unwrap().insert(token.clone());
     let member_id = format!("v{}", NEXT_MEMBER.fetch_add(1, Ordering::Relaxed));
     MEMBERS.lock().unwrap().push(MemberEntry {
-        m: state::Member { id: member_id.clone(), name: name.clone(), host: false, cam: false },
+        m: state::Member { id: member_id.clone(), name: name.clone(), host: false },
         avatar: avatar.clone(),
     });
     if let Some(a) = &avatar {
@@ -2344,61 +2170,13 @@ async fn handle_viewer(
         }
     };
 
-    // Câmera do espectador: ele abre um stream STREAM_CAM; o vídeo vai para todos os outros.
-    let cams_in = {
-        let (conn, member_id) = (conn.clone(), member_id.clone());
+    // Versões antigas ainda podem ligar a câmera (até a v0.9.23): recusa o vídeo dela, sem afetar o resto.
+    let refuse_cams = {
+        let conn = conn.clone();
         async move {
             loop {
                 let mut st = conn.accept_uni().await?;
-                let mut kind = [0u8; 1];
-                if st.read_exact(&mut kind).await.is_err() || kind[0] != net::STREAM_CAM || CAMHUB.lock().unwrap().contains_key(&member_id) {
-                    continue;
-                }
-                let tx = cam_start(&member_id);
-                log(crate::tr!("[câmera] {} ligou a câmera.", "[camera] {} turned the camera on.", member_name(&member_id)));
-                let mut buf = Vec::new();
-                while let Ok(true) = net::read_msg(&mut st, &mut buf).await {
-                    if buf.len() > 1 << 20 {
-                        break; // câmera não manda pedaços tão grandes
-                    }
-                    let _ = tx.send(CamChunk { key: crate::cam::has_sps(&buf), data: Bytes::copy_from_slice(&buf) });
-                }
-                drop(tx);
-                cam_end(&member_id);
-                log(crate::tr!("[câmera] {} desligou a câmera.", "[camera] {} turned the camera off.", member_name(&member_id)));
-            }
-            #[allow(unreachable_code)]
-            anyhow::Ok(())
-        }
-    };
-
-    // Câmeras dos outros (e a do transmissor) para este espectador.
-    let cams_out = {
-        let (conn, member_id) = (conn.clone(), member_id.clone());
-        async move {
-            let Some(mut ev) = CAM_EVENTS.lock().unwrap().as_ref().map(|e| e.subscribe()) else {
-                std::future::pending::<()>().await;
-                unreachable!()
-            };
-            let mut set = tokio::task::JoinSet::new();
-            let existing: Vec<(String, broadcast::Receiver<CamChunk>)> =
-                CAMHUB.lock().unwrap().iter().filter(|(id, _)| **id != member_id).map(|(id, t)| (id.clone(), t.subscribe())).collect();
-            for (id, rx) in existing {
-                set.spawn(forward_cam(conn.clone(), id, rx));
-            }
-            loop {
-                tokio::select! {
-                    id = ev.recv() => match id {
-                        Ok(id) if id != member_id => {
-                            if let Some(rx) = CAMHUB.lock().unwrap().get(&id).map(|t| t.subscribe()) {
-                                set.spawn(forward_cam(conn.clone(), id, rx));
-                            }
-                        }
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
-                    },
-                    Some(_) = set.join_next() => {}
-                }
+                let _ = st.stop(0u32.into());
             }
             #[allow(unreachable_code)]
             anyhow::Ok(())
@@ -2410,16 +2188,12 @@ async fn handle_viewer(
         r = audio => r,
         r = stats => r,
         r = control_task => r,
-        r = cams_in => r,
-        r = cams_out => r,
+        r = refuse_cams => r,
         e = conn.closed() => Err(e.into()),
     };
     viewers.lock().unwrap().remove(&addr);
     CONNS.lock().unwrap().remove(&addr.to_string());
     SLOTS.lock().unwrap().remove(&addr.to_string());
-    if CAMHUB.lock().unwrap().contains_key(&member_id) {
-        cam_end(&member_id);
-    }
     MEMBERS.lock().unwrap().retain(|e| e.m.id != member_id);
     state::host(|h| {
         h.avatars.remove(&member_id);

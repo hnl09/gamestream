@@ -53,10 +53,8 @@ import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Tela do vídeo: o decodificador HEVC do celular (MediaCodec, modo de baixa latência) mostra a
@@ -79,26 +77,12 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private final ArrayDeque<String[]> chatLines = new ArrayDeque<>(); // {texto, horário}
     private volatile int videoW, videoH;
     private Overlay overlay;
-    private LinearLayout avatarCol, camCol;
-    private Button saveBtn, camsBtn;
+    private LinearLayout avatarCol;
+    private Button saveBtn;
     private boolean saveData, inPip;
     private final Map<String, String> names = new HashMap<>();
     private final Map<String, Bitmap> avatars = new HashMap<>();
     private final List<JSONObject> roster = new ArrayList<>();
-    /** Câmeras: slot -> janelinha. */
-    private final Map<Long, CamTile> cams = new HashMap<>();
-    private final Set<String> hiddenCams = new HashSet<>();
-    private boolean camsOff;
-    private Thread camThread;
-
-    /** Janelinha de câmera: superfície + decodificador H.264 (criado no primeiro quadro-chave). */
-    private static final class CamTile {
-        String id, name;
-        FrameLayout box;
-        SurfaceView view;
-        volatile Surface surface;
-        MediaCodec codec;
-    }
     private volatile int audioRate = 0, audioCh = 2;
     private volatile boolean audioPcm;
     private String hostName = "";
@@ -128,13 +112,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         FrameLayout.LayoutParams al = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
         al.setMargins(dp(12), dp(12), 0, 0);
         root.addView(avatarCol, al);
-
-        // Câmeras de quem ligou (canto superior direito). Toque numa para escondê-la só para você.
-        camCol = new LinearLayout(this);
-        camCol.setOrientation(LinearLayout.VERTICAL);
-        FrameLayout.LayoutParams ccl = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-        ccl.setMargins(0, dp(12), dp(12), 0);
-        root.addView(camCol, ccl);
 
         status = text(17, Color.WHITE);
         status.setGravity(Gravity.CENTER);
@@ -181,14 +158,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         saveBtn = button("", false);
         saveBtn.setOnClickListener(v -> setSaveData(!saveData, true));
         bar.addView(saveBtn);
-        camsBtn = button("📷", false);
-        camsBtn.setOnClickListener(v -> {
-            camsOff = !camsOff;
-            if (!camsOff) hiddenCams.clear();
-            refreshCams();
-            Toast.makeText(this, camsOff ? "Câmeras escondidas" : "Câmeras visíveis", Toast.LENGTH_SHORT).show();
-        });
-        bar.addView(camsBtn);
         Button stats = button("📶", false);
         stats.setOnClickListener(v -> info.setVisibility(info.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
         bar.addView(stats);
@@ -231,8 +200,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         h = Native.start(i.getStringExtra("target"), i.getStringExtra("password"), i.getStringExtra("nick"), getFilesDir().getAbsolutePath());
         running = true;
         setSaveData(saveData, false);
-        camThread = new Thread(this::camLoop, "gs-cams");
-        camThread.start();
         ui.post(eventLoop);
     }
 
@@ -557,9 +524,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                 overlay.addStroke(v.optString("from"), pts);
                 break;
             }
-            case "cam":
-                camEvent(v.optLong("slot"), v.optString("id"), v.optBoolean("on"));
-                break;
             case "stats":
                 info.setText(String.format("Perda %.1f%% · alvo %d Mbps · %dx%d", v.optDouble("loss", 0), v.optInt("target", 0), videoW, videoH));
                 break;
@@ -686,7 +650,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         inPip = pip;
         int vis = pip ? View.GONE : View.VISIBLE;
         avatarCol.setVisibility(vis);
-        camCol.setVisibility(vis);
         chat.setVisibility(vis);
         if (pip) {
             bar.setVisibility(View.GONE);
@@ -712,8 +675,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         Native.stop(h);
         try { if (videoThread != null) videoThread.join(500); } catch (InterruptedException ignored) {}
         try { if (audioThread != null) audioThread.join(500); } catch (InterruptedException ignored) {}
-        try { if (camThread != null) camThread.join(500); } catch (InterruptedException ignored) {}
-        for (CamTile t : cams.values()) releaseCam(t);
     }
 
     // ---------------------------------------------------------------- toque: menu, apontar, desenhar
@@ -891,115 +852,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size + dp(4), size + dp(4));
             lp.bottomMargin = dp(6);
             avatarCol.addView(iv, lp);
-        }
-    }
-
-    // ---------------------------------------------------------------- câmeras
-
-    private void camEvent(long slot, String id, boolean on) {
-        if (on) {
-            CamTile t = new CamTile();
-            t.id = id;
-            t.name = names.containsKey(id) ? names.get(id) : "";
-            cams.put(slot, t);
-        } else {
-            CamTile t = cams.remove(slot);
-            if (t != null) releaseCam(t);
-        }
-        refreshCams();
-    }
-
-    private void refreshCams() {
-        camCol.removeAllViews();
-        int shown = 0;
-        for (Map.Entry<Long, CamTile> e : cams.entrySet()) {
-            CamTile t = e.getValue();
-            if (camsOff || hiddenCams.contains(t.id) || shown >= 4) {
-                t.surface = null;
-                continue;
-            }
-            shown++;
-            if (t.box == null) {
-                t.box = new FrameLayout(this);
-                t.view = new SurfaceView(this);
-                t.view.setZOrderMediaOverlay(true);
-                t.box.addView(t.view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                TextView label = text(12, Color.WHITE);
-                label.setShadowLayer(4, 0, 0, Color.BLACK);
-                label.setText(t.name.isEmpty() ? "📷" : t.name);
-                FrameLayout.LayoutParams ll = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
-                ll.setMargins(dp(6), 0, 0, dp(4));
-                t.box.addView(label, ll);
-                t.view.getHolder().addCallback(new SurfaceHolder.Callback() {
-                    @Override public void surfaceCreated(SurfaceHolder holder) { t.surface = holder.getSurface(); }
-                    @Override public void surfaceChanged(SurfaceHolder holder, int f, int w, int hh) {}
-                    @Override public void surfaceDestroyed(SurfaceHolder holder) { t.surface = null; }
-                });
-                t.box.setOnClickListener(v -> {
-                    hiddenCams.add(t.id);
-                    refreshCams();
-                    Toast.makeText(this, "Câmera escondida só para você (📷 no menu mostra de novo)", Toast.LENGTH_SHORT).show();
-                });
-            }
-            if (t.box.getParent() != null) ((ViewGroup) t.box.getParent()).removeView(t.box);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(150), dp(112));
-            lp.bottomMargin = dp(8);
-            camCol.addView(t.box, lp);
-        }
-    }
-
-    private void releaseCam(CamTile t) {
-        synchronized (t) {
-            if (t.codec != null) {
-                try { t.codec.stop(); t.codec.release(); } catch (Exception ignored) {}
-                t.codec = null;
-            }
-        }
-    }
-
-    /** Decodifica as câmeras (H.264, pequenas) para as janelinhas. */
-    private void camLoop() {
-        byte[] buf = new byte[1 << 20];
-        long[] meta = new long[3];
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        while (running) {
-            int n = Native.pollCam(h, buf, meta);
-            if (n < 0) break;
-            if (n == 0) continue;
-            CamTile t = cams.get(meta[2]);
-            if (t == null) continue;
-            synchronized (t) {
-                try {
-                    if (t.surface == null) {
-                        if (t.codec != null) { t.codec.release(); t.codec = null; }
-                        continue;
-                    }
-                    if (t.codec == null) {
-                        if (meta[1] == 0) continue;
-                        MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 320, 240);
-                        if (Build.VERSION.SDK_INT >= 30) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-                        t.codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-                        t.codec.configure(f, t.surface, null, 0);
-                        t.codec.start();
-                    }
-                    int idx = t.codec.dequeueInputBuffer(10000);
-                    if (idx >= 0) {
-                        ByteBuffer in = t.codec.getInputBuffer(idx);
-                        in.clear();
-                        in.put(buf, 0, n);
-                        t.codec.queueInputBuffer(idx, 0, n, System.nanoTime() / 1000, 0);
-                    }
-                    int o;
-                    while ((o = t.codec.dequeueOutputBuffer(info, 0)) >= 0 || o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        if (o >= 0) t.codec.releaseOutputBuffer(o, true);
-                    }
-                } catch (Exception e) {
-                    if (t.codec != null) {
-                        try { t.codec.release(); } catch (Exception ignored) {}
-                        t.codec = null;
-                    }
-                }
-            }
         }
     }
 

@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "gamestream"
-version = "0.9.23"
+version = "0.9.24"
 dependencies = [
  "anyhow",
  "base64",

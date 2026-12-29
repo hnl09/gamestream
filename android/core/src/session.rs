@@ -201,28 +201,7 @@ async fn stats_stream(st: quinn::RecvStream, s: Arc<Shared>) -> Result<()> {
     Ok(())
 }
 
-/// Câmera de alguém: [tamanho do id][id] e depois vídeo H.264.
-async fn cam_stream(mut st: quinn::RecvStream, s: Arc<Shared>, slot: i64) -> Result<()> {
-    let mut n = [0u8; 1];
-    st.read_exact(&mut n).await?;
-    let mut id = vec![0u8; n[0] as usize];
-    st.read_exact(&mut id).await?;
-    let id = String::from_utf8_lossy(&id).to_string();
-    s.event(json!({ "t": "cam", "slot": slot, "id": id, "on": true }));
-    let mut buf = Vec::new();
-    let mut split = proto::H264Splitter::default();
-    let r = async {
-        while proto::read_msg(&mut st, &mut buf).await? {
-            split.push(&buf, |au, key| s.push_cam(au, key, slot));
-        }
-        anyhow::Ok(())
-    }
-    .await;
-    s.event(json!({ "t": "cam", "slot": slot, "id": id, "on": false }));
-    r
-}
-
-/// Canal que o celular ainda não mostra (ex.: câmeras): lê e descarta. Largar o canal faria o
+/// Canal que o celular não mostra (ex.: câmeras de versões antigas): lê e descarta. Largar o canal faria o
 /// transmissor achar que deu erro e derrubar a conexão inteira.
 async fn drain_stream(mut st: quinn::RecvStream) -> Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
@@ -292,7 +271,6 @@ async fn session(j: Joined, s: Arc<Shared>, token: &mut Option<String>) -> End {
             let _ = tx.send(json!({ "t": "quality_req", "low": true }));
         }
     }
-    let mut next_slot: i64 = 1;
     let end = loop {
         let mut st = match pending.take() {
             Some(st) => st,
@@ -338,11 +316,6 @@ async fn session(j: Joined, s: Arc<Shared>, token: &mut Option<String>) -> End {
             }
             proto::STREAM_STATS => {
                 tasks.spawn(stats_stream(st, s2));
-            }
-            proto::STREAM_CAM => {
-                let slot = next_slot;
-                next_slot += 1;
-                tasks.spawn(cam_stream(st, s2, slot));
             }
             _ => {
                 // Outros: o app do celular não usa, mas mantém o canal aberto.

@@ -11,8 +11,6 @@ pub struct Member {
     pub id: String,
     pub name: String,
     pub host: bool,
-    /// Está com a câmera ligada.
-    pub cam: bool,
 }
 
 #[derive(Default, Clone)]
@@ -42,9 +40,6 @@ pub struct HostStatus {
     pub preview_open: bool,
     /// Codificação pausada porque ninguém está assistindo.
     pub paused: bool,
-    /// A sua câmera está ligada (e um erro dela, se houver).
-    pub cam_on: bool,
-    pub cam_error: Option<String>,
     /// Histórico (a cada 2 s): taxa de saída em `mbps` e bitrate alvo em `fps` (reaproveita Sample).
     pub history: std::collections::VecDeque<Sample>,
     /// Código da sala no servidor de encontro (ex.: "KX7-92B") e se ela está conectada.
@@ -155,9 +150,6 @@ pub struct ViewStatus {
     pub notice: Option<String>,
     /// Histórico das estatísticas (1 amostra por segundo, últimos 3 minutos).
     pub history: std::collections::VecDeque<Sample>,
-    /// A sua câmera está ligada (e um erro dela, se houver).
-    pub cam_on: bool,
-    pub cam_error: Option<String>,
     /// O transmissor ligou o modo privacidade ("Volto já").
     pub privacy: bool,
     /// Ajuste de imagem escolhido pelo transmissor.

@@ -82,6 +82,16 @@ fn pal() -> Palette {
     pal_of(crate::settings::theme())
 }
 
+/// Cores do tema para os controles dentro da janela do vídeo (ver `set_theme` em overlay.lua):
+/// destaque, texto nele, ao vivo, fundo, cartão, borda, apagado, botão+, texto, claro (0/1) e
+/// arredondamento, separados por "-".
+pub fn overlay_theme() -> String {
+    let p = pal();
+    let h = |c: Color32| format!("{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+    let colors = [p.accent, p.on_accent, p.live, p.bg, p.card, p.border, p.muted, p.widget_hover, p.text].map(h).join("-");
+    format!("{colors}-{}-{}", p.light as u8, p.radius as u32)
+}
+
 fn pal_of(t: crate::settings::Theme) -> Palette {
     use crate::settings::Theme;
     //                                  destaque  texto nele ao vivo   online    fundo     cartão    borda     apagado   barra     campo     botão     botão+    texto
@@ -947,9 +957,6 @@ struct App {
     last_input: std::time::Instant,
     /// Sala para entrar assim que a conexão atual terminar (link aberto enquanto assistia outra).
     join_after_stop: Option<String>,
-    /// Câmeras do PC (listadas em segundo plano) e a escolhida.
-    cam_devices: Arc<std::sync::Mutex<Option<Vec<String>>>>,
-    cam_sel: String,
     /// Preferências já salvas (para gravar só quando algo muda) e quando mudou por último.
     saved_prefs: String,
     prefs_changed: Option<std::time::Instant>,
@@ -1026,8 +1033,6 @@ impl App {
             saved_prefs: String::new(),
             prefs_changed: None,
             join_after_stop: None,
-            cam_devices: Arc::new(std::sync::Mutex::new(None)),
-            cam_sel: String::new(),
         };
         a.refresh();
         a.load_prefs();
@@ -1955,7 +1960,7 @@ impl App {
         }
     }
 
-    /// Aba "Ajustes" da transmissão: replay e pasta, imagem, câmera e o gráfico.
+    /// Aba "Ajustes" da transmissão: replay e pasta, imagem e o gráfico.
     fn host_settings_tab(&mut self, ui: &mut egui::Ui, st: &state::HostStatus) {
         card_help(ui, crate::i18n::t("\u{E8C2} Privacidade, gravação e replay"), crate::i18n::t("Atalhos durante o jogo: Ctrl+F9 = modo privacidade · Ctrl+F10 = salvar replay."), |ui| {
             ui.horizontal(|ui| {
@@ -2012,7 +2017,6 @@ impl App {
                 host::set_image(img);
             }
         });
-        self.cam_card(ui, true, st.cam_on, st.cam_error.clone());
         card(ui, crate::tr!("\u{E154} Transmissão", "\u{E154} Stream").as_str(), |ui| {
             let out: Vec<f32> = st.history.iter().map(|s| s.mbps).collect();
             let target: Vec<f32> = st.history.iter().map(|s| s.fps).collect();
@@ -2296,9 +2300,6 @@ impl App {
                             if m.host {
                                 ui.label(RichText::new(crate::i18n::t("\u{E0F2} transmitindo")).small().color(pal().live));
                             }
-                            if m.cam {
-                                ui.label(RichText::new("\u{E9B2}").small()).on_hover_text(crate::i18n::t("Câmera ligada"));
-                            }
                             if m.id == vs.my_id {
                                 ui.label(RichText::new(crate::i18n::t("(você)")).small().color(pal().muted));
                             }
@@ -2306,7 +2307,6 @@ impl App {
                     }
                 });
                 if vs.has_control {
-                    self.cam_card(ui, false, vs.cam_on, vs.cam_error.clone());
                 }
             }
             2 => {
@@ -2878,76 +2878,6 @@ fn bitrate_guide(ui: &mut egui::Ui, chosen: u32, friends: &mut u32) {
 }
 
 impl App {
-    /// Card "Câmera": ligar/desligar a sua câmera e mostrar (ou não) as dos outros.
-    fn cam_card(&mut self, ui: &mut egui::Ui, hosting: bool, cam_on: bool, cam_error: Option<String>) {
-        // Lista as câmeras uma vez (o FFmpeg demora ~1 s); "⟳" lista de novo.
-        if self.cam_devices.lock().unwrap().is_none() {
-            *self.cam_devices.lock().unwrap() = Some(Vec::new());
-            let list = self.cam_devices.clone();
-            std::thread::spawn(move || {
-                let found = crate::updater::ffmpeg_present().map(|f| crate::cam::list(&f)).unwrap_or_default();
-                *list.lock().unwrap() = Some(found);
-            });
-        }
-        let devices = self.cam_devices.lock().unwrap().clone().unwrap_or_default();
-        card_help(ui, crate::i18n::t("\u{E9B2} Câmera"), crate::i18n::t("As câmeras aparecem em janelinhas no canto da tela: arraste para mover (elas se encaixam sem ficar uma por cima da outra) e use a roda do mouse para mudar o tamanho. Botão direito: \"Desativar vídeo\" esconde a câmera daquela pessoa só para você. Cada câmera usa ~0,35 Mbps. Desligada por padrão."), |ui| {
-            tall(ui);
-            if cam_on {
-                ui.horizontal(|ui| {
-                    dot_label(ui, RichText::new(crate::i18n::t("Sua câmera está ligada")).strong(), pal().live);
-                    if ui.button(crate::i18n::t("Desligar câmera")).clicked() {
-                        if hosting { host::set_camera(None) } else { viewer::set_camera(None) }
-                    }
-                });
-            } else {
-                // Da direita para a esquerda: os botões primeiro e a lista de câmeras ocupa o que sobrar
-                // (nunca passa da borda, seja qual for a largura do texto dos botões).
-                let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 6.0);
-                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .button(crate::i18n::t("\u{E9B2} Ligar minha câmera"))
-                        .clicked()
-                    {
-                        let dev = Some(self.cam_sel.clone());
-                        if hosting { host::set_camera(dev) } else { viewer::set_camera(dev) }
-                    }
-                    if ui.button("\u{E094}").on_hover_text(crate::i18n::t("Procurar câmeras de novo")).clicked() {
-                        *self.cam_devices.lock().unwrap() = None;
-                    }
-                    let label = if self.cam_sel.is_empty() { crate::i18n::t("Câmera padrão").to_string() } else { self.cam_sel.clone() };
-                    egui::ComboBox::from_id_salt(if hosting { "cam_h" } else { "cam_v" })
-                        .width(ui.available_width().max(80.0))
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.cam_sel, String::new(), crate::i18n::t("Câmera padrão"));
-                            for d in &devices {
-                                ui.selectable_value(&mut self.cam_sel, d.clone(), d);
-                            }
-                        });
-                });
-            }
-            if let Some(e) = cam_error {
-                ui.label(RichText::new(format!("\u{E4E0} {e}")).small().color(warn_color()));
-            }
-            let mut show = crate::settings::show_cams();
-            if ui.checkbox(&mut show, crate::i18n::t("Mostrar as câmeras dos outros")).changed() {
-                crate::settings::set_show_cams(show);
-            }
-            let hidden = crate::cam::hidden_list();
-            if !hidden.is_empty() {
-                ui.label(RichText::new(crate::i18n::t("Vídeos desativados (só para você):")).small().color(pal().muted));
-                for name in hidden {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("\u{E3DE} {name}"));
-                        if ui.small_button(crate::i18n::t("Mostrar")).clicked() {
-                            crate::cam::unhide(&name);
-                        }
-                    });
-                }
-            }
-        });
-    }
-
     /// Últimas escolhas da interface (sem a senha), salvas em settings.json.
     fn prefs_json(&self) -> serde_json::Value {
         let audio_sel = match &self.audio_sel {
@@ -2987,7 +2917,6 @@ impl App {
             "view_out": self.view_out,
             "volume": self.volume,
             "muted": self.muted,
-            "cam_device": self.cam_sel,
         })
     }
 
@@ -3061,7 +2990,6 @@ impl App {
         self.view_out = p["view_out"].as_str().filter(|d| self.out_devices.iter().any(|o| o == d)).map(String::from);
         self.volume = p["volume"].as_f64().map(|v| v as f32).unwrap_or(self.volume).clamp(0.0, 2.0);
         self.muted = b("muted", self.muted);
-        self.cam_sel = p["cam_device"].as_str().unwrap_or("").to_string();
     }
 
     /// Grava as escolhas quando mudam (no máximo uma vez por segundo, para não gravar a cada quadro
