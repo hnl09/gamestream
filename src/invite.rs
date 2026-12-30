@@ -106,6 +106,8 @@ impl AddrKind {
 /// Endereço local, tipo e descrição (no idioma atual).
 pub fn local_addrs(port: u16) -> Vec<(SocketAddr, AddrKind, String)> {
     let mut out = Vec::new();
+    // Teste: enquanto este arquivo existir, a VPN fica como se estivesse desligada.
+    let no_vpn = std::env::var_os("GAMESTREAM_TEST_NO_VPN").is_some_and(|p| std::path::Path::new(&p).exists());
     for iface in if_addrs::get_if_addrs().unwrap_or_default() {
         if iface.is_loopback() {
             continue;
@@ -116,6 +118,7 @@ pub fn local_addrs(port: u16) -> Vec<(SocketAddr, AddrKind, String)> {
             IpAddr::V4(v4) if v4.is_private() => {
                 (AddrKind::Lan, crate::tr!("rede local ({})", "local network ({})", iface.name))
             }
+            IpAddr::V4(v4) if is_cgnat(v4) && no_vpn => continue,
             IpAddr::V4(v4) if is_cgnat(v4) => (AddrKind::Vpn, format!("VPN/Tailscale ({})", iface.name)),
             IpAddr::V4(_) => (AddrKind::PublicV4, crate::i18n::t("IPv4 público").into()),
             IpAddr::V6(v6) if (v6.segments()[0] & 0xe000) == 0x2000 => {
@@ -126,6 +129,46 @@ pub fn local_addrs(port: u16) -> Vec<(SocketAddr, AddrKind, String)> {
         out.push((SocketAddr::new(ip, port), kind, label));
     }
     out
+}
+
+pub type Addr = (SocketAddr, AddrKind, String);
+
+/// Endereços do convite: o do roteador (UPnP), se houver, e os deste PC, do melhor para o pior.
+pub fn collect(router: Option<&Addr>, local: Vec<Addr>) -> Vec<Addr> {
+    let mut out: Vec<Addr> = router.cloned().into_iter().collect();
+    let mut v6 = 0;
+    for a in local {
+        if a.1 == AddrKind::PublicV6 {
+            v6 += 1;
+            if v6 > 2 {
+                continue;
+            }
+        }
+        if !out.iter().any(|x| x.0 == a.0) {
+            out.push(a);
+        }
+    }
+    out.sort_by_key(|(_, kind, _)| *kind);
+    out
+}
+
+/// Os mesmos endereços, em qualquer ordem?
+pub fn same_addrs(a: &[Addr], b: &[Addr]) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| y.0 == x.0))
+}
+
+/// Quem consegue chegar: 0 = todos, 1 = só com IPv6, 2 = só pela VPN, 3 = só na rede local.
+pub fn reach_level(addrs: &[Addr]) -> u8 {
+    let has = |k: AddrKind| addrs.iter().any(|(_, kind, _)| *kind == k);
+    if has(AddrKind::PublicV4) {
+        0
+    } else if has(AddrKind::PublicV6) {
+        1
+    } else if has(AddrKind::Vpn) {
+        2
+    } else {
+        3
+    }
 }
 
 /// Tipo de um endereço do convite (do lado de quem assiste, para entender se há caminho).
@@ -262,6 +305,22 @@ mod tests {
 
     fn a(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn vpn_turned_on_later() {
+        let lan = (a("192.168.15.71:9000"), AddrKind::Lan, "lan".to_string());
+        let vpn = (a("100.101.102.103:9000"), AddrKind::Vpn, "vpn".to_string());
+        let before = collect(None, vec![lan.clone()]);
+        assert_eq!(reach_level(&before), 3);
+        let after = collect(None, vec![lan.clone(), vpn.clone()]);
+        assert_eq!((after[0].1, reach_level(&after)), (AddrKind::Vpn, 2));
+        assert!(!same_addrs(&before, &after));
+        // Outra ordem não é mudança; o endereço do roteador continua na lista.
+        assert!(same_addrs(&after, &collect(None, vec![vpn.clone(), lan.clone()])));
+        let router = (a("189.1.2.3:9000"), AddrKind::PublicV4, "upnp".to_string());
+        let r = collect(Some(&router), vec![lan, vpn]);
+        assert_eq!((r.len(), r[0].1, reach_level(&r)), (3, AddrKind::PublicV4, 0));
     }
 
     #[test]

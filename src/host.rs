@@ -262,6 +262,67 @@ pub fn follow_enabled() -> bool {
     FOLLOW.load(Ordering::Relaxed)
 }
 
+fn invite_text(addrs: &[invite::Addr], fp: &[u8; 32]) -> String {
+    invite::encode(&addrs.iter().map(|(a, _, _)| *a).collect::<Vec<_>>(), fp)
+}
+
+/// Lista de endereços para mostrar a quem transmite.
+fn reach_text(addrs: &[invite::Addr]) -> Vec<String> {
+    let mut reach: Vec<String> = addrs.iter().map(|(a, _, label)| format!("{label}: {a}")).collect();
+    if !addrs.iter().any(|(_, kind, _)| kind.is_internet()) {
+        reach.push(crate::i18n::t("⚠ Nenhum endereço acessível pela internet foi encontrado; apenas conexões na rede local são possíveis. Consulte a seção \"Conexão pela internet\" do LEIA-ME.").into());
+    } else if addrs.iter().any(|(_, kind, _)| *kind == invite::AddrKind::PublicV6) {
+        reach.push(crate::i18n::t("Obs.: conexões IPv6 exigem que o espectador também tenha IPv6 e que o modem permita conexões de entrada.").into());
+    }
+    reach
+}
+
+/// A rede mudou durante a transmissão (ex.: o Tailscale foi ligado depois): atualiza o convite e a sala,
+/// sem derrubar quem já está assistindo. Nunca termina.
+async fn watch_addrs(port: u16, router: Option<invite::Addr>, mut current: Vec<invite::Addr>, fp: [u8; 32], room: Option<&crate::room::RoomHost>) {
+    let mut pending: Option<Vec<invite::Addr>> = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let Ok(local) = tokio::task::spawn_blocking(move || invite::local_addrs(port)).await else { continue };
+        // Sem rede nenhuma por um instante: mantém o convite até ela voltar.
+        if local.is_empty() {
+            pending = None;
+            continue;
+        }
+        let new = invite::collect(router.as_ref(), local);
+        if invite::same_addrs(&new, &current) {
+            pending = None;
+            continue;
+        }
+        // Só vale quando a mesma lista aparece duas vezes seguidas (a rede pode estar no meio da troca).
+        if !pending.as_ref().is_some_and(|p| invite::same_addrs(p, &new)) {
+            pending = Some(new);
+            continue;
+        }
+        pending = None;
+        let (text, reach, level) = (invite_text(&new, &fp), reach_text(&new), invite::reach_level(&new));
+        if let Some(r) = room {
+            r.set_invite(text.clone());
+        }
+        log(crate::tr!("[conexão] a rede mudou: convite atualizado.", "[connection] the network changed: invite updated."));
+        for (a, _, label) in new.iter().filter(|n| !current.iter().any(|c| c.0 == n.0)) {
+            log(format!("  + {label}: {a}"));
+        }
+        for (a, _, label) in current.iter().filter(|c| !new.iter().any(|n| c.0 == n.0)) {
+            log(format!("  - {label}: {a}"));
+        }
+        state::host(|h| {
+            h.invite = Some(text);
+            h.reach = reach;
+            if h.reach_level != level {
+                h.reach_level = level;
+                h.blocked_tries = 0;
+            }
+        });
+        current = new;
+    }
+}
+
 /// Com "áudio do aplicativo": o som acompanha a janela transmitida (o jogo que o launcher abriu, ou outra
 /// fonte escolhida durante a transmissão). Nunca termina.
 async fn audio_follow(current_source: &Mutex<Source>, main: Option<(audio::MainSource, audio::CaptureSource)>) {
@@ -1575,7 +1636,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     log(crate::tr!("Código de segurança deste host: {code}", "This host's security code: {code}"));
     state::host(|h| h.security_code = code);
 
-    let mut addrs: Vec<(SocketAddr, invite::AddrKind, String)> = Vec::new();
+    let mut router_addr: Option<invite::Addr> = None;
     let mut mapping = None;
     let mut cgnat = false;
     if o.upnp {
@@ -1584,7 +1645,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
             Ok(Ok((m, ext))) => {
                 if invite::is_public_v4(ext) {
                     log(crate::tr!("UPnP: porta UDP {} aberta no roteador.", "UPnP: UDP port {} opened on the router.", o.port));
-                    addrs.push((
+                    router_addr = Some((
                         SocketAddr::new(ext, o.port),
                         invite::AddrKind::PublicV4,
                         crate::i18n::t("IPv4 público (porta aberta via UPnP)").into(),
@@ -1601,37 +1662,11 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
             Err(_) => log(crate::i18n::t("UPnP indisponível: o roteador não respondeu")),
         }
     }
-    let mut v6 = 0;
-    for (a, kind, label) in invite::local_addrs(o.port) {
-        if kind == invite::AddrKind::PublicV6 {
-            v6 += 1;
-            if v6 > 2 {
-                continue;
-            }
-        }
-        if !addrs.iter().any(|(x, _, _)| *x == a) {
-            addrs.push((a, kind, label));
-        }
-    }
-    addrs.sort_by_key(|(_, kind, _)| *kind);
-    let invite_code = invite::encode(&addrs.iter().map(|(a, _, _)| *a).collect::<Vec<_>>(), &id.fingerprint);
-    let mut reach: Vec<String> = addrs.iter().map(|(a, _, label)| format!("{label}: {a}")).collect();
-    if !addrs.iter().any(|(_, kind, _)| kind.is_internet()) {
-        reach.push(crate::i18n::t("⚠ Nenhum endereço acessível pela internet foi encontrado; apenas conexões na rede local são possíveis. Consulte a seção \"Conexão pela internet\" do LEIA-ME.").into());
-    } else if addrs.iter().any(|(_, kind, _)| *kind == invite::AddrKind::PublicV6) {
-        reach.push(crate::i18n::t("Obs.: conexões IPv6 exigem que o espectador também tenha IPv6 e que o modem permita conexões de entrada.").into());
-    }
+    let addrs = invite::collect(router_addr.as_ref(), invite::local_addrs(o.port));
+    let invite_code = invite_text(&addrs, &id.fingerprint);
+    let reach = reach_text(&addrs);
     // Quem consegue assistir (para avisar e explicar como liberar para todos).
-    let has_kind = |k: invite::AddrKind| addrs.iter().any(|(_, kind, _)| *kind == k);
-    let reach_level: u8 = if has_kind(invite::AddrKind::PublicV4) {
-        0
-    } else if has_kind(invite::AddrKind::PublicV6) {
-        1
-    } else if has_kind(invite::AddrKind::Vpn) {
-        2
-    } else {
-        3
-    };
+    let reach_level = invite::reach_level(&addrs);
     match reach_level {
         1 => log(crate::i18n::t("Atenção: só quem tem IPv6 consegue te assistir agora (sem IPv4 aberto). Veja \"Quem consegue te assistir\" para liberar para todos.")),
         2 => log(crate::i18n::t("Atenção: só quem está na mesma VPN (Tailscale) consegue te assistir.")),
@@ -1843,7 +1878,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
             // Quem tenta entrar sem caminho até você (ex.: sem IPv6 quando você só aceita IPv6).
             let viewer_v6 = addrs.iter().any(|a| invite::kind_of(a.ip()) == Some(invite::AddrKind::PublicV6));
             let viewer_vpn = addrs.iter().any(|a| invite::kind_of(a.ip()) == Some(invite::AddrKind::Vpn));
-            let blocked = match reach_level {
+            let blocked = match state::host(|h| h.reach_level) {
                 1 => !viewer_v6,
                 2 => !viewer_vpn,
                 3 => true,
@@ -1865,6 +1900,8 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
         }
     };
 
+    let addr_watch = watch_addrs(o.port, router_addr, addrs, id.fingerprint, _room.as_ref());
+
     let res = tokio::select! {
         r = encoder => r,
         r = low_encoder => r,
@@ -1878,6 +1915,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
         _ = stats => Ok(()),
         _ = chat_log => Ok(()),
         _ = audio_follower => Ok(()),
+        _ = addr_watch => Ok(()),
         _ = controller => Ok(()),
         _ = renew => Ok(()),
         _ = stop => Ok(()),

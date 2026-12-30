@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -118,6 +118,14 @@ fn agent() -> ureq::Agent {
 /// Mantém a sala aberta enquanto existir; ao ser descartada, fecha a conexão.
 pub struct RoomHost {
     stop: Arc<AtomicBool>,
+    invite: Arc<Mutex<String>>,
+}
+
+impl RoomHost {
+    /// Os endereços mudaram: quem entrar daqui em diante recebe o convite novo.
+    pub fn set_invite(&self, invite: String) {
+        *self.invite.lock().unwrap() = invite;
+    }
 }
 
 impl Drop for RoomHost {
@@ -131,12 +139,14 @@ impl Drop for RoomHost {
 pub fn start_host(server: String, code: String, invite: String, secret: String, punch: UnboundedSender<Vec<SocketAddr>>) -> RoomHost {
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
+    let invite = Arc::new(Mutex::new(invite));
+    let invite2 = invite.clone();
     std::thread::spawn(move || {
         let url = format!("{}/v1/room/{code}/host", server.replacen("http", "ws", 1));
         let mut backoff = 2u64;
         let mut first = true;
         while !stop2.load(Ordering::Relaxed) {
-            match run_host(&url, &invite, &secret, &punch, &stop2) {
+            match run_host(&url, &invite2, &secret, &punch, &stop2) {
                 Ok(()) => break,
                 Err(e) => {
                     state::host(|h| h.room_online = false);
@@ -156,10 +166,10 @@ pub fn start_host(server: String, code: String, invite: String, secret: String, 
         }
         state::host(|h| h.room_online = false);
     });
-    RoomHost { stop }
+    RoomHost { stop, invite }
 }
 
-fn run_host(url: &str, invite: &str, secret: &str, punch: &UnboundedSender<Vec<SocketAddr>>, stop: &AtomicBool) -> Result<()> {
+fn run_host(url: &str, invite: &Mutex<String>, secret: &str, punch: &UnboundedSender<Vec<SocketAddr>>, stop: &AtomicBool) -> Result<()> {
     use tungstenite::{stream::MaybeTlsStream, Message};
     let (mut ws, _) = tungstenite::connect(url).context(crate::i18n::t("sem conexão com o servidor de encontro"))?;
     let timeout = Some(Duration::from_millis(500));
@@ -171,13 +181,18 @@ fn run_host(url: &str, invite: &str, secret: &str, punch: &UnboundedSender<Vec<S
     // O jogo/título vai junto: quem está "de olho" na sala já recebe o aviso com ele.
     let mut act = crate::activity::current();
     state::host(|h| h.activity = act.clone());
-    let hello = serde_json::json!({
-        "type": "hello",
-        "invite": invite,
-        "secret": secret,
-        "activity": crate::activity::Activity::to_json(&act),
-    });
-    ws.send(Message::text(hello.to_string()))?;
+    let hello = |invite: &str, act: &Option<crate::activity::Activity>| {
+        let m = serde_json::json!({
+            "type": "hello",
+            "invite": invite,
+            "secret": secret,
+            "activity": crate::activity::Activity::to_json(act),
+        });
+        Message::text(m.to_string())
+    };
+    let mut sent = invite.lock().unwrap().clone();
+    ws.send(hello(&sent, &act))?;
+    let mut greeted = false;
     let mut last_ping = Instant::now();
     let mut last_act = Instant::now();
     CALL.store(false, Ordering::Relaxed);
@@ -201,6 +216,12 @@ fn run_host(url: &str, invite: &str, secret: &str, punch: &UnboundedSender<Vec<S
                 let m = serde_json::json!({ "type": "activity", "activity": crate::activity::Activity::to_json(&act) });
                 ws.send(Message::text(m.to_string()))?;
             }
+        }
+        // Convite novo (mudou a rede): o servidor troca o antigo na mesma conexão, sem avisar ninguém.
+        let now = invite.lock().unwrap().clone();
+        if now != sent {
+            sent = now;
+            ws.send(hello(&sent, &act))?;
         }
         if CALL.swap(false, Ordering::Relaxed) {
             ws.send(Message::text(r#"{"type":"call"}"#))?;
@@ -226,7 +247,10 @@ fn run_host(url: &str, invite: &str, secret: &str, punch: &UnboundedSender<Vec<S
         match v["type"].as_str() {
             Some("ok") => {
                 state::host(|h| h.room_online = true);
-                log(crate::i18n::t("[sala] conectada ao servidor de encontro: espectadores conectam automaticamente."));
+                if !greeted {
+                    greeted = true;
+                    log(crate::i18n::t("[sala] conectada ao servidor de encontro: espectadores conectam automaticamente."));
+                }
             }
             Some("punch") => {
                 let addrs: Vec<SocketAddr> = v["addrs"]
