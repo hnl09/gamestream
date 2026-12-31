@@ -313,10 +313,8 @@ async fn write(room: Option<String>, video: Vec<Au>, audio: Vec<(Instant, Bytes)
     for au in &video {
         m.video(au);
     }
-    // O mesmo atraso que você escolheu para o som casar com a imagem.
-    let delay = Duration::from_millis(crate::audio::audio_delay() as u64);
     for (at, pcm) in &audio {
-        m.audio(pcm, *at + delay);
+        m.audio(pcm, *at);
     }
     let p = m.finish().await?;
     crate::library::remember_clip(&p, &host, activity);

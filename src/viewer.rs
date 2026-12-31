@@ -926,6 +926,9 @@ async fn run_session(
     // Soma dos quadrados (f32 em bits u64 via acumulação inteira) e nº de amostras de áudio recebidas.
     let audio_sq = Arc::new(AtomicU64::new(0));
     let audio_n = Arc::new(AtomicU64::new(0));
+    // Maior espera (ms) por vídeo da rede e maior demora do player para aceitar, no último segundo.
+    let (wait_ms, player_ms) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let mut worst = Worst::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut last_frames, mut last_bytes, mut last_t) = (0u64, 0u64, std::time::Instant::now());
@@ -1206,16 +1209,29 @@ async fn run_session(
                         state::view(|s| s.host_version = Some(String::new()));
                     }
                     log_tick += 1;
+                    let s = state::view(|v| v.stats.clone());
+                    // O primeiro segundo é a conexão começando.
+                    let (w, pl) = (wait_ms.swap(0, Ordering::Relaxed), player_ms.swap(0, Ordering::Relaxed));
+                    if log_tick > 1 {
+                        worst.second(&Second {
+                            fps: ((f - last_frames) as f64 / dt).round() as u32,
+                            wait: w as u32,
+                            player: pl as u32,
+                            host_pause: s.host_pause,
+                            mbps: (b - last_bytes) as f64 * 8.0 / 1e6 / dt,
+                            loss: s.loss,
+                        }, crate::logfile::clock());
+                    }
                     if log_tick % 60 == 0 {
-                        let s = state::view(|v| v.stats.clone());
                         crate::logfile::write(&format!(
-                            "[resumo] ping {} ms, {} FPS, perda {:.1}%, {:.1} Mbps (alvo {} Mbps){}",
+                            "[resumo] ping {} ms, {} FPS, perda {:.1}%, {:.1} Mbps (alvo {} Mbps){}{}",
                             ping,
                             ((f - last_frames) as f64 / dt).round(),
                             s.loss,
                             (b - last_bytes) as f64 * 8.0 / 1e6 / dt,
                             s.target,
-                            if state::view(|v| v.low) { ", versão leve" } else { "" }
+                            if state::view(|v| v.low) { ", versão leve" } else { "" },
+                            std::mem::take(&mut worst).text()
                         ));
                     }
                     state::view(|v| {
@@ -1242,14 +1258,20 @@ async fn run_session(
                 }
                 have_video = true;
                 let (frames, bytes, stdin) = (frames.clone(), bytes.clone(), p.stdin.clone());
+                let (wait_ms, player_ms) = (wait_ms.clone(), player_ms.clone());
                 tasks.spawn(async move {
                     let mut pipe_in = stdin.lock().await;
                     let mut buf = Vec::new();
+                    let mut t = std::time::Instant::now();
                     while net::read_msg(&mut st, &mut buf).await? {
+                        wait_ms.fetch_max(t.elapsed().as_millis() as u64, Ordering::Relaxed);
                         frames.fetch_add(count_frames(&buf), Ordering::Relaxed);
                         bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
                         crate::clip::video(&buf);
+                        t = std::time::Instant::now();
                         pipe_in.write_all(&buf).await?;
+                        player_ms.fetch_max(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        t = std::time::Instant::now();
                     }
                     Err(anyhow!(crate::i18n::t("o vídeo parou de chegar")))
                 });
@@ -1267,16 +1289,19 @@ async fn run_session(
                     while let Some(l) = lines.next_line().await? {
                         let mut loss = None;
                         let mut target = None;
+                        let mut pause = None;
                         for kv in l.split(';') {
                             match kv.split_once('=') {
                                 Some(("loss", v)) => loss = v.parse::<f64>().ok(),
                                 Some(("target", v)) => target = v.parse::<u32>().ok(),
+                                Some(("pause", v)) => pause = v.parse::<u32>().ok(),
                                 _ => {}
                             }
                         }
                         state::view(|v| {
                             if let Some(x) = loss { v.stats.loss = x; }
                             if let Some(x) = target { v.stats.target = x; }
+                            if let Some(x) = pause { v.stats.host_pause = x; }
                         });
                     }
                     anyhow::Ok(())
@@ -1348,6 +1373,63 @@ async fn run_session(
     };
     tasks.abort_all();
     result
+}
+
+/// O que aconteceu em um segundo da transmissão recebida.
+struct Second {
+    fps: u32,
+    /// Maior espera (ms) por vídeo da rede.
+    wait: u32,
+    /// Maior demora (ms) do player para aceitar o vídeo.
+    player: u32,
+    /// Maior pausa (ms) do encoder de quem transmite.
+    host_pause: u32,
+    mbps: f64,
+    loss: f64,
+}
+
+/// O pior de cada minuto, para o arquivo de log mostrar os trancos (e de quem são) que a média esconde.
+#[derive(Default)]
+struct Worst {
+    /// (maior espera, hora, FPS naquele segundo, pausa do encoder perto dela)
+    wait: Option<(u32, String, u32, u32)>,
+    player: u32,
+    peak_mbps: f64,
+    loss: f64,
+    last_pause: u32,
+    /// O pior momento foi o segundo anterior (a pausa do encoder pode ser avisada só agora).
+    fresh: bool,
+}
+
+impl Worst {
+    fn second(&mut self, s: &Second, clock: String) {
+        // O aviso do transmissor chega a cada segundo, fora de compasso: vale o deste ou o do vizinho.
+        let pause = s.host_pause.max(self.last_pause);
+        self.last_pause = s.host_pause;
+        match &mut self.wait {
+            Some(w) if w.0 >= s.wait => {
+                if self.fresh {
+                    w.3 = w.3.max(s.host_pause);
+                }
+                self.fresh = false;
+            }
+            w => {
+                *w = Some((s.wait, clock, s.fps, pause));
+                self.fresh = true;
+            }
+        }
+        self.player = self.player.max(s.player);
+        self.peak_mbps = self.peak_mbps.max(s.mbps);
+        self.loss = self.loss.max(s.loss);
+    }
+
+    fn text(&self) -> String {
+        let Some((wait, clock, fps, pause)) = &self.wait else { return String::new() };
+        format!(
+            " | pior: {wait} ms sem vídeo às {clock} ({fps} FPS; encoder do transmissor parou {pause} ms), player {} ms, pico {:.1} Mbps, perda máx. {:.1}%",
+            self.player, self.peak_mbps, self.loss
+        )
+    }
 }
 
 /// Conta frames num pedaço de HEVC: cada NAL de vídeo com first_slice_segment_in_pic_flag começa um frame.
@@ -1496,5 +1578,25 @@ async fn mpv_control(
             *synced.lock().unwrap() = Some(c);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worst_second_of_the_minute() {
+        let sec = |wait, host_pause, mbps| Second { fps: 60, wait, player: 1, host_pause, mbps, loss: 0.0 };
+        let mut w = Worst::default();
+        assert_eq!(w.text(), "");
+        w.second(&sec(17, 0, 10.0), "10:00:01".into());
+        w.second(&sec(300, 0, 26.5), "10:00:02".into());
+        // O transmissor só avisou da pausa no segundo seguinte.
+        w.second(&sec(18, 290, 9.0), "10:00:03".into());
+        // Uma pausa menor, depois, não troca o pior momento nem a causa dele.
+        w.second(&sec(90, 400, 9.0), "10:00:04".into());
+        assert_eq!(w.wait, Some((300, "10:00:02".into(), 60, 290)));
+        assert!(w.text().contains("300 ms sem vídeo às 10:00:02") && w.text().contains("pico 26.5"));
     }
 }

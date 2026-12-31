@@ -169,6 +169,8 @@ pub struct ViewStats {
     pub mbps: f64,
     /// Bitrate alvo do host.
     pub target: u32,
+    /// Maior pausa (ms) entre quadros no encoder do transmissor, no último segundo.
+    pub host_pause: u32,
     /// Nível do áudio recebido (dBFS) no último segundo; None = nenhum pacote de áudio chegou.
     pub audio_db: Option<f32>,
 }

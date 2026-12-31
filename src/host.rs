@@ -620,6 +620,36 @@ struct Viewer {
 
 type Viewers = Arc<Mutex<HashMap<SocketAddr, Viewer>>>;
 
+/// Pausas entre os quadros que saem do encoder: separa "o PC de quem transmite engasgou" de "a rede atrasou".
+#[derive(Default)]
+struct Pauses {
+    last: Option<Instant>,
+    list: std::collections::VecDeque<(Instant, u32)>,
+}
+
+impl Pauses {
+    fn frame(&mut self, now: Instant) {
+        if let Some(l) = self.last.replace(now) {
+            let ms = now.duration_since(l).as_millis() as u32;
+            if ms >= 30 {
+                self.list.push_back((now, ms));
+            }
+        }
+        while self.list.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(61)) {
+            self.list.pop_front();
+        }
+    }
+
+    /// Maior pausa (ms) nos últimos `win`, contando a que ainda não acabou.
+    fn worst(&self, now: Instant, win: Duration) -> u32 {
+        let open = self.last.map_or(0, |l| now.duration_since(l).as_millis() as u32);
+        let past = self.list.iter().filter(|(t, _)| now.duration_since(*t) <= win).map(|(_, ms)| *ms).max().unwrap_or(0);
+        past.max(if open >= 30 { open } else { 0 })
+    }
+}
+
+static PAUSES: std::sync::LazyLock<Mutex<Pauses>> = std::sync::LazyLock::new(|| Mutex::new(Pauses::default()));
+
 /// Versão leve: 1280x720 a 30 FPS (no máximo).
 const LOW_W: u32 = 1280;
 const LOW_H: u32 = 720;
@@ -1153,6 +1183,7 @@ async fn encoder_loop(
                     }
                 }
                 bytes_out.fetch_add(n as u64, Ordering::Relaxed);
+                PAUSES.lock().unwrap().frame(Instant::now());
                 let mut raw = Bytes::copy_from_slice(&buf[..n]);
                 // Modo privacidade: nada da tela sai do PC (nem para a gravação).
                 if privacy() {
@@ -1748,6 +1779,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     let (cap_tx, cap_rx) = watch::channel(cap.clone());
     let current_source = Mutex::new(o.source.clone());
     set_live_source(&o.source);
+    *PAUSES.lock().unwrap() = Pauses::default();
     let tracker = track_window(&current_source, &cap_tx, gfx);
     let follower = follow_game(&current_source, &cap_tx, gfx);
     let audio_follower = audio_follow(&current_source, audio_main);
@@ -1834,13 +1866,14 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
             // Resumo por minuto no arquivo de log (para investigar problemas depois).
             tick += 1;
             if tick % 30 == 0 {
+                let pause = PAUSES.lock().unwrap().worst(Instant::now(), Duration::from_secs(60));
                 let (target, low, priv_) = state::host(|h| (h.bitrate, h.low_active.then_some(h.low_bitrate), h.privacy));
                 let who: Vec<String> = list
                     .iter()
                     .map(|v| format!("{} ping {} ms, perda {:.1}%, {:.1} Mbps{}", v.name, v.ping_ms, v.loss, v.mbps, if v.low { ", versão leve" } else { "" }))
                     .collect();
                 crate::logfile::write(&format!(
-                    "[resumo] saída {mbps:.1} Mbps, alvo {target} Mbps{}{} | {} espectador(es){}{}",
+                    "[resumo] saída {mbps:.1} Mbps, alvo {target} Mbps, maior pausa do encoder {pause} ms{}{} | {} espectador(es){}{}",
                     low.map(|b| format!(", versão leve {b} Mbps")).unwrap_or_default(),
                     if priv_ { ", privacidade ligada" } else { "" },
                     list.len(),
@@ -2213,7 +2246,8 @@ async fn handle_viewer(
                 let (sent, lost) = (now.sent_packets - prev.sent_packets, now.lost_packets - prev.lost_packets);
                 let loss = if sent > 0 { lost as f64 * 100.0 / sent as f64 } else { 0.0 };
                 let target = if low.load(Ordering::Relaxed) { state::host(|h| h.low_bitrate) } else { state::host(|h| h.bitrate) };
-                s.write_all(format!("loss={loss:.2};target={target}\n").as_bytes()).await?;
+                let pause = PAUSES.lock().unwrap().worst(Instant::now(), Duration::from_millis(1100));
+                s.write_all(format!("loss={loss:.2};target={target};pause={pause}\n").as_bytes()).await?;
                 prev = now;
             }
             #[allow(unreachable_code)]
@@ -2378,6 +2412,26 @@ async fn handle_viewer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encoder_pauses() {
+        use super::*;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut p = Pauses::default();
+        for i in 0..=60 {
+            p.frame(at(i * 16)); // 60 FPS: nenhuma pausa
+        }
+        assert_eq!(p.worst(at(965), Duration::from_secs(1)), 0);
+        p.frame(at(1260)); // engasgou 300 ms
+        p.frame(at(1276));
+        assert_eq!(p.worst(at(1280), Duration::from_secs(1)), 300);
+        // A que ainda não acabou também conta; a antiga sai da janela.
+        assert_eq!(p.worst(at(2676), Duration::from_secs(1)), 1400);
+        p.frame(at(2676));
+        assert_eq!(p.worst(at(2680), Duration::from_secs(1)), 1400);
+        assert_eq!(p.worst(at(2680), Duration::from_secs(60)), 1400);
+    }
+
     #[test]
     fn old_nvidia_driver() {
         let e = "[hevc_nvenc @ 0] Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0\n\

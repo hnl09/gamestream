@@ -931,7 +931,6 @@ struct App {
     follow_game: bool,
     /// Título da transmissão (opcional) que aparece no aviso para os amigos.
     stream_title: String,
-    audio_delay: u32,
     host_image: crate::control::Image,
     view_image: Option<crate::control::Image>,
     win_refreshed: std::time::Instant,
@@ -1002,7 +1001,6 @@ impl App {
             preview: true,
             follow_game: true,
             stream_title: String::new(),
-            audio_delay: 0,
             host_image: crate::control::Image::default(),
             view_image: None,
             win_refreshed: std::time::Instant::now(),
@@ -2340,19 +2338,6 @@ impl App {
                         }
                     });
                 }
-                card(ui, crate::i18n::t("Som"), |ui| {
-                    tall(ui);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(crate::i18n::t("\u{E44A} Sincronia do som")).color(pal().muted));
-                        if ui
-                            .add(egui::Slider::new(&mut self.audio_delay, 0..=400).suffix(" ms").step_by(10.0))
-                            .on_hover_text(crate::i18n::t("Som adiantado em relação à imagem? Atrase o som até a voz e os efeitos casarem com a imagem (vale na hora)."))
-                            .changed()
-                        {
-                            crate::audio::set_audio_delay(self.audio_delay);
-                        }
-                    });
-                });
                 card_help(ui, &crate::tr!("\u{EAE0} Clipe", "\u{EAE0} Clip"), &crate::tr!("Ctrl+F10 salva o clipe em Gravações.", "Ctrl+F10 saves the clip to Recordings."), |ui| {
                     ui.horizontal(|ui| {
                         let mut on = crate::settings::replay();
@@ -2911,7 +2896,6 @@ impl App {
             "preview": self.preview,
             "follow_game": self.follow_game,
             "stream_title": self.stream_title,
-            "audio_delay": self.audio_delay,
             "image": img_json(&self.host_image),
             "view_image": self.view_image.as_ref().map(img_json),
             "audio": self.audio,
@@ -2963,8 +2947,6 @@ impl App {
         self.follow_game = b("follow_game", self.follow_game);
         self.stream_title = p["stream_title"].as_str().unwrap_or("").chars().take(crate::activity::MAX_LEN).collect();
         crate::activity::set_title(&self.stream_title);
-        self.audio_delay = n("audio_delay", self.audio_delay).min(500);
-        crate::audio::set_audio_delay(self.audio_delay);
         if p["image"].is_object() {
             self.host_image = crate::control::Image::from_json(&p["image"]);
             host::set_image(self.host_image);

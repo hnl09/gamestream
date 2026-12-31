@@ -37,6 +37,11 @@ fn timestamp() -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
 }
 
+/// Hora atual (HH:MM:SS), para citar um momento numa mensagem.
+pub fn clock() -> String {
+    timestamp()[11..19].to_string()
+}
+
 /// Grava uma linha (com data e hora). Mensagens de várias linhas ficam indentadas.
 pub fn write(msg: &str) {
     // Conversas do chat são pessoais: só fica registrado que houve uma mensagem.
