@@ -17,6 +17,7 @@ mod library;
 mod link;
 mod net;
 mod notify;
+mod pins;
 mod popup;
 mod procaudio;
 mod record;

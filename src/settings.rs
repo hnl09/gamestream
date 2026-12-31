@@ -110,6 +110,11 @@ fn path() -> PathBuf {
     PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("GameStream").join("settings.json")
 }
 
+/// Identidade de cada transmissor que você já assistiu (pins.rs).
+pub fn known_hosts() -> PathBuf {
+    path().with_file_name("known-hosts")
+}
+
 /// Português se o idioma do Windows OU o formato regional for português (muitos usuários no Brasil
 /// usam o Windows em inglês com a região "Português (Brasil)"); caso contrário, inglês.
 fn system_is_pt() -> bool {

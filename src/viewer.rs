@@ -687,8 +687,8 @@ async fn connect(
     }
 
     // Código de sala (ex.: KX7-92B): o servidor de encontro devolve o convite do transmissor e o avisa
-    // para liberar a conexão. O código é conferido contra a identidade recebida, então o servidor não
-    // consegue redirecionar para outro transmissor.
+    // para liberar a conexão. O código é conferido contra a identidade recebida e, da segunda vez em
+    // diante, a identidade inteira (pins.rs).
     let server = crate::room::server();
     let mut room_notified = false;
     let room_code;
@@ -717,6 +717,16 @@ async fn connect(
         }
         inv
     };
+    // O código é curto: quem já foi assistido uma vez é reconhecido pela identidade inteira. Confere antes de
+    // conectar e de mandar a senha.
+    let known = crate::settings::known_hosts();
+    if let (Some(code), Some(fp)) = (&room_code, &inv.fingerprint) {
+        if !crate::pins::accepts(&known, code, fp) {
+            let code = crate::room::display(code);
+            bail!(Fatal(crate::tr!("por segurança, a conexão foi cancelada: a sala {code} respondeu com uma identidade diferente da que você já conhece (possível interceptação). Avise a pessoa por outro meio e não informe a senha",
+                "for your safety, the connection was cancelled: room {code} answered with a different identity from the one you already know (possible interception). Tell the person another way and do not share the password")));
+        }
+    }
     if inv.fingerprint.is_none() && !reconnecting {
         log(crate::i18n::t("Aviso: conexão por IP direto, sem verificação da identidade do transmissor. Recomenda-se usar o convite GS-..."));
     }
@@ -800,6 +810,12 @@ async fn connect(
     if inv.fingerprint.is_none() && o.password.is_some() {
         conn.close(0u32.into(), b"");
         bail!(Fatal(crate::i18n::t("por segurança, a senha só é enviada em conexões pelo convite GS-..., que verifica a identidade do transmissor").into()));
+    }
+    // A conexão provou que é mesmo essa identidade: guarda para as próximas vezes.
+    if let (Some(code), Some(fp)) = (&room_code, &inv.fingerprint) {
+        if let Err(e) = crate::pins::remember(&known, code, fp) {
+            log(crate::tr!("[segurança] não consegui guardar a identidade desta sala: {e}", "[security] could not save this room's identity: {e}"));
+        }
     }
     let mut auth = conn.open_uni().await?;
     auth.write_all(o.password.clone().unwrap_or_default().as_bytes()).await?;

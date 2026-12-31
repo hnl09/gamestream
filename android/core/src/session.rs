@@ -100,6 +100,14 @@ async fn connect(o: &Opts, s: &Shared, token: Option<&str>, reconnecting: bool) 
         }
         inv
     };
+    // O código é curto: quem já foi assistido uma vez é reconhecido pela identidade inteira (como no PC).
+    let known = std::path::Path::new(&o.data_dir).join("known-hosts");
+    let id = inv.fingerprint.map(|fp| (proto::code_from_fp(&fp), fp));
+    if let Some((code, fp)) = &id {
+        if !crate::pins::accepts(&known, code, fp) {
+            return Err(End::Fatal(format!("por segurança, a conexão foi cancelada: a sala {} respondeu com uma identidade diferente da que você já conhece (possível interceptação). Avise a pessoa por outro meio e não informe a senha", proto::display(code))));
+        }
+    }
     s.status("Conectando ao transmissor...");
     ep.set_default_client_config(proto::client_config(inv.fingerprint).map_err(lost)?);
 
@@ -138,6 +146,12 @@ async fn connect(o: &Opts, s: &Shared, token: Option<&str>, reconnecting: bool) 
     };
     tries.abort_all();
 
+    // A conexão provou que é mesmo essa identidade: guarda para as próximas vezes.
+    if let Some((code, fp)) = &id {
+        if let Err(e) = crate::pins::remember(&known, code, fp) {
+            crate::alog(&format!("não consegui guardar a identidade da sala: {e}"));
+        }
+    }
     let mut auth = conn.open_uni().await.map_err(|e| lost(e.into()))?;
     auth.write_all(o.password.as_bytes()).await.map_err(|e| lost(e.into()))?;
     let _ = auth.finish();

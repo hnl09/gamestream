@@ -143,10 +143,11 @@ Na primeira execução, permita o acesso do GameStream à rede quando o Firewall
 
 - **Conexão criptografada**: vídeo, áudio e senha trafegam diretamente entre os computadores por QUIC com TLS 1.3.
 - **Proteção contra interceptação**: o convite contém a impressão digital do certificado do transmissor; conexões com qualquer outro computador são recusadas. Transmissor e espectadores podem conferir o mesmo **código de segurança**.
+- **Identidade lembrada**: o código da sala é só um resumo curto da identidade do transmissor. Por isso, na primeira conexão com cada sala o aplicativo guarda a identidade inteira (só no seu computador ou celular, em `known-hosts`) e, dali em diante, recusa qualquer outra com o mesmo código, mesmo que venha do servidor de encontro. Na primeira vez, para ter certeza, comparem o código de segurança por voz.
 - **Senha**: enviada somente após a verificação da identidade do transmissor. Cada tentativa incorreta é atrasada em 1 segundo.
 - **Sem conta e sem coleta de dados**: a transmissão ocorre diretamente entre os computadores. Além dessa conexão, o aplicativo acessa apenas o GitHub (atualizações e download do FFmpeg), o seu roteador (UPnP, se ativado), dois serviços públicos que informam o endereço da sua internet (STUN da Cloudflare e do Google, ao transmitir e ao entrar em uma sala; recebem só esse pedido, sem nenhum dado seu além do endereço IP) e o **servidor de encontro** (Cloudflare Worker, código em [`worker/`](worker/)).
 - **Proteção contra abuso no servidor de encontro**: limite de pedidos por IP (60 por minuto; teste de conexão, 20), para ninguém esgotar a cota gratuita.
-- **Servidor de encontro**: recebe somente os endereços de rede necessários para conectar transmissor e espectador; vídeo, áudio e senha nunca passam por ele, e nada é registrado. O código da sala é derivado da identidade do transmissor, e o aplicativo do espectador confere essa correspondência, de modo que nem o servidor consegue redirecionar a conexão para outro computador.
+- **Servidor de encontro**: recebe somente os endereços de rede necessários para conectar transmissor e espectador; vídeo, áudio e senha nunca passam por ele, e nada é registrado. O código da sala é derivado da identidade do transmissor, e o aplicativo do espectador confere essa correspondência.
 - **Sala de espera**: com ela ativada, ninguém recebe a transmissão sem a sua aprovação, mesmo conhecendo o código e a senha. Para lembrar quem já foi aprovado, cada espectador apresenta uma chave secreta derivada de um segredo local e da identidade do transmissor (uma chave diferente para cada transmissor); o transmissor guarda apenas o hash dela.
 - **Link de convite**: o app registra o tipo de link `gamestream://` apenas para o usuário atual (sem administrador); a página https do link só abre o app com o código da sala.
 - **Chat, nome e foto**: trafegam pela mesma conexão criptografada, diretamente entre os computadores; nada passa pelo servidor de encontro. Fotos recebidas são validadas (PNG de até 96 KB e 256×256) antes de serem exibidas.
@@ -235,6 +236,7 @@ WASAPI (por aplicativo + microfone) ─► mixer ──────────�
 | `src/host.rs` | encoder, distribuição aos espectadores, controle de bitrate |
 | `src/viewer.rs` | conexão (múltiplos endereços), player, estatísticas |
 | `src/net.rs` | QUIC/TLS, identidade persistente, verificação por pinning |
+| `src/pins.rs` | identidades já conhecidas dos transmissores (também usado no app Android) |
 | `src/stun.rs` | endereço público para a conexão direta (também usado no app Android) |
 | `src/invite.rs` | convites, endereços locais/IPv6/VPN, UPnP |
 | `src/sources.rs` | monitores e janelas |

@@ -31,8 +31,8 @@ pub fn server() -> Option<String> {
 }
 
 /// Código da sala: 6 caracteres derivados do SHA-256 da impressão digital do transmissor
-/// (mesmo algoritmo do worker). Como o espectador confere o código contra a identidade recebida,
-/// nem o servidor consegue redirecionar para outro transmissor.
+/// (mesmo algoritmo do worker). O espectador confere o código contra a identidade recebida e, a partir da
+/// segunda vez, a identidade inteira (pins.rs).
 pub fn code_from_fp(fp: &[u8; 32]) -> String {
     let h = Sha256::digest(fp);
     let mut n = u64::from_be_bytes(h[..8].try_into().unwrap());
