@@ -262,6 +262,9 @@ pub fn follow_enabled() -> bool {
     FOLLOW.load(Ordering::Relaxed)
 }
 
+/// Quanto esperar pela descoberta do endereço público (normalmente responde em poucos milissegundos).
+const STUN_LIMIT: Duration = Duration::from_millis(1500);
+
 fn invite_text(addrs: &[invite::Addr], fp: &[u8; 32]) -> String {
     invite::encode(&addrs.iter().map(|(a, _, _)| *a).collect::<Vec<_>>(), fp)
 }
@@ -279,17 +282,37 @@ fn reach_text(addrs: &[invite::Addr]) -> Vec<String> {
 
 /// A rede mudou durante a transmissão (ex.: o Tailscale foi ligado depois): atualiza o convite e a sala,
 /// sem derrubar quem já está assistindo. Nunca termina.
-async fn watch_addrs(port: u16, router: Option<invite::Addr>, mut current: Vec<invite::Addr>, fp: [u8; 32], room: Option<&crate::room::RoomHost>) {
+async fn watch_addrs(
+    port: u16,
+    sock: &crate::stun::StunSocket,
+    router: Option<invite::Addr>,
+    mut direct: Option<invite::Addr>,
+    mut current: Vec<invite::Addr>,
+    fp: [u8; 32],
+    room: Option<&crate::room::RoomHost>,
+) {
     let mut pending: Option<Vec<invite::Addr>> = None;
+    let (mut round, mut silent) = (0u32, 0u32);
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
+        // A cada 15 s: mantém aberta a porta que o roteador deu a este socket (ele a esquece se ficar parada)
+        // e percebe se o endereço público mudou.
+        round += 1;
+        if round % 5 == 0 {
+            let found = sock.discover(STUN_LIMIT).await;
+            // Uma ou outra pergunta sem resposta é só pacote perdido.
+            silent = if found.addr.is_some() { 0 } else { silent + 1 };
+            if found.addr.is_some() || silent >= 3 {
+                direct = invite::direct_addr(&found);
+            }
+        }
         let Ok(local) = tokio::task::spawn_blocking(move || invite::local_addrs(port)).await else { continue };
         // Sem rede nenhuma por um instante: mantém o convite até ela voltar.
         if local.is_empty() {
             pending = None;
             continue;
         }
-        let new = invite::collect(router.as_ref(), local);
+        let new = invite::collect(router.iter().chain(&direct), local);
         if invite::same_addrs(&new, &current) {
             pending = None;
             continue;
@@ -1006,8 +1029,20 @@ async fn has_gfxcapture(ffmpeg: &str) -> bool {
     out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("gfxcapture AVOptions"))
 }
 
+/// O FFmpeg avisa quando cada quadro entra no encoder? (FFmpeg 6 ou mais novo)
+async fn has_encoder_timing(ffmpeg: &str) -> bool {
+    let out = Command::new(ffmpeg)
+        .args(["-hide_banner", "-h", "full"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .await;
+    out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("stats_enc_pre_fmt"))
+}
+
 /// Acha um VPS HEVC (NAL tipo 32) — o encoder sempre manda VPS/SPS/PPS antes de cada keyframe.
-fn find_vps(b: &[u8]) -> Option<usize> {
+pub(crate) fn find_vps(b: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i + 3 < b.len() {
         if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 && (b[i + 3] >> 1) & 0x3f == 32 {
@@ -1133,6 +1168,7 @@ async fn encoder_loop(
     let mut tip_shown = false;
     // Encoder travado na qualidade mínima: quando foi reiniciado por isso e quantas vezes seguidas.
     let mut unstuck: Option<(Instant, u32)> = None;
+    let timing = has_encoder_timing(&o.ffmpeg).await;
     loop {
         // Ninguém assistindo (nem a pré-visualização aberta): pausa a codificação para poupar a placa
         // de vídeo; volta assim que alguém entra (ele recebe a imagem a partir do primeiro keyframe).
@@ -1148,8 +1184,16 @@ async fn encoder_loop(
         let br = *br_rx.borrow_and_update();
         let cap = fallback.clone().unwrap_or_else(|| cap_rx.borrow_and_update().clone());
         let started = Instant::now();
+        let mut args = ffmpeg_args(o, &cap, enc, cpu_copy, br, false, None);
+        if timing {
+            // Uma linha quando cada quadro entra no encoder (para medir quanto a compressão demora).
+            let out = args.len() - 3; // antes de "-f hevc -"
+            args.splice(out..out, ["-stats_enc_pre", "pipe:2", "-stats_enc_pre_fmt", "gs-in {n}"].map(String::from));
+        }
+        *crate::sync::ENCODER.lock().unwrap() = Default::default();
+        let mut frames = crate::sync::FrameCounter::default();
         let mut child = Command::new(&o.ffmpeg)
-            .args(ffmpeg_args(o, &cap, enc, cpu_copy, br, false, None))
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1162,6 +1206,12 @@ async fn encoder_loop(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(l)) = lines.next_line().await {
+                if let Some(n) = l.strip_prefix("gs-in ") {
+                    if let Ok(n) = n.trim().parse() {
+                        crate::sync::ENCODER.lock().unwrap().entered(n, Instant::now());
+                    }
+                    continue;
+                }
                 log(format!("[ffmpeg] {l}"));
             }
         });
@@ -1184,6 +1234,7 @@ async fn encoder_loop(
                 }
                 bytes_out.fetch_add(n as u64, Ordering::Relaxed);
                 PAUSES.lock().unwrap().frame(Instant::now());
+                crate::sync::ENCODER.lock().unwrap().left(frames.count(&buf[..n]), Instant::now());
                 let mut raw = Bytes::copy_from_slice(&buf[..n]);
                 // Modo privacidade: nada da tela sai do PC (nem para a gravação).
                 if privacy() {
@@ -1660,7 +1711,6 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
     // Rede: identidade fixa + endpoint dual-stack (IPv4 e IPv6).
     let id = net::load_identity()?;
     let (ep, punch_sock) = net::server_endpoint(o.port, &id)?;
-    let punch_sock = Arc::new(punch_sock);
     let (punch_tx, mut punch_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<SocketAddr>>();
     *PUNCH.lock().unwrap() = Some(punch_tx.clone());
     let code = net::security_code(&id.fingerprint);
@@ -1683,8 +1733,8 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
                     ));
                 } else {
                     cgnat = true;
-                    log(crate::tr!("UPnP: porta aberta, porém o roteador está atrás de CGNAT da operadora (IP externo {ext}). \
-                         Conexões externas por IPv4 não são possíveis; utilize IPv6 ou uma VPN (Tailscale).", "UPnP: port opened, but the router is behind the ISP's CGNAT (external IP {ext}). External IPv4 connections are not possible; use IPv6 or a VPN (Tailscale)."
+                    log(crate::tr!("UPnP: porta aberta, porém o roteador está atrás de CGNAT da operadora (IP externo {ext}): abrir porta não resolve.",
+                         "UPnP: port opened, but the router is behind the ISP's CGNAT (external IP {ext}): opening a port does not help."
                     ));
                 }
                 mapping = Some(m);
@@ -1693,7 +1743,17 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
             Err(_) => log(crate::i18n::t("UPnP indisponível: o roteador não respondeu")),
         }
     }
-    let addrs = invite::collect(router_addr.as_ref(), invite::local_addrs(o.port));
+    // Endereço público sem porta aberta: com ele, a maioria dos amigos entra mesmo sem UPnP, IPv6 ou VPN.
+    let found = punch_sock.discover(STUN_LIMIT).await;
+    let direct = invite::direct_addr(&found);
+    if direct.is_some() {
+        log(crate::i18n::t("Conexão direta disponível: a maioria dos amigos consegue entrar sem abrir porta no roteador."));
+    } else if found.varies {
+        log(crate::i18n::t("Conexão direta indisponível: o seu roteador (ou a operadora) usa uma porta diferente para cada destino."));
+    } else {
+        log(crate::i18n::t("Conexão direta indisponível: não foi possível descobrir o endereço público desta internet."));
+    }
+    let addrs = invite::collect(router_addr.iter().chain(&direct), invite::local_addrs(o.port));
     let invite_code = invite_text(&addrs, &id.fingerprint);
     let reach = reach_text(&addrs);
     // Quem consegue assistir (para avisar e explicar como liberar para todos).
@@ -1933,7 +1993,7 @@ async fn run_inner(mut o: HostOpts, stop: impl Future<Output = ()>) -> Result<()
         }
     };
 
-    let addr_watch = watch_addrs(o.port, router_addr, addrs, id.fingerprint, _room.as_ref());
+    let addr_watch = watch_addrs(o.port, &punch_sock, router_addr, direct, addrs, id.fingerprint, _room.as_ref());
 
     let res = tokio::select! {
         r = encoder => r,
@@ -2247,7 +2307,10 @@ async fn handle_viewer(
                 let loss = if sent > 0 { lost as f64 * 100.0 / sent as f64 } else { 0.0 };
                 let target = if low.load(Ordering::Relaxed) { state::host(|h| h.low_bitrate) } else { state::host(|h| h.bitrate) };
                 let pause = PAUSES.lock().unwrap().worst(Instant::now(), Duration::from_millis(1100));
-                s.write_all(format!("loss={loss:.2};target={target};pause={pause}\n").as_bytes()).await?;
+                // Quanto a imagem sai daqui depois do som (a versão leve espera um quadro de 30 FPS, não de 60).
+                let lag = crate::sync::host_lag().map(|l| l + if low.load(Ordering::Relaxed) { 17 } else { 0 });
+                let lag = lag.map(|l| format!(";lag={l}")).unwrap_or_default();
+                s.write_all(format!("loss={loss:.2};target={target};pause={pause}{lag}\n").as_bytes()).await?;
                 prev = now;
             }
             #[allow(unreachable_code)]

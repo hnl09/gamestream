@@ -9,6 +9,9 @@ name = "gamestream"
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
+[features]
+nat-test = []
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

@@ -26,6 +26,7 @@ use tokio::{
 use crate::{
     audio, invite, net,
     state::{self, log, view_phase, ViewCtl, ViewPhase},
+    sync,
 };
 
 pub struct ViewOpts {
@@ -100,6 +101,7 @@ pub fn mpv_args(mode: &str, title: &str, ipc: Option<&str>) -> Vec<String> {
         "--hwdec=auto",
         "--vd-lavc-threads=1",
         "--video-latency-hacks=yes",
+        "--swapchain-depth=2",
         "--demuxer-lavf-format=hevc",
         "--demuxer-lavf-probesize=32",
         "--demuxer-lavf-analyzeduration=0",
@@ -461,7 +463,9 @@ struct Joined {
 /// Janela do vídeo (mpv). Sobrevive às reconexões: a imagem volta na mesma janela.
 struct Player {
     child: tokio::process::Child,
-    stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
+    stdin: Arc<tokio::sync::Mutex<tokio::fs::File>>,
+    /// Quanto cada quadro demora de quando chega até aparecer.
+    clock: Arc<Mutex<sync::PlayerClock>>,
     osd_tx: tokio::sync::mpsc::UnboundedSender<String>,
     ev_rx: tokio::sync::mpsc::UnboundedReceiver<OverlayEv>,
     ipc: tokio::task::JoinHandle<()>,
@@ -669,13 +673,18 @@ async fn connect(
     }
     // Este PC também precisa de uma sala, para o transmissor ter você nos amigos (só na primeira vez).
     let own_room = tokio::task::spawn_blocking(crate::notify::ensure_own_room);
-    let mut ep = net::client_bind()?;
+    let (mut ep, sock) = net::client_bind()?;
     let local_port = ep.local_addr()?.port();
-    let reply_addrs: Vec<SocketAddr> = invite::local_addrs(local_port)
+    // Endereço público deste socket, para a conexão direta (sem porta aberta em nenhum dos lados).
+    let direct = sock.discover(Duration::from_millis(800)).await.addr.map(SocketAddr::from);
+    let mut reply_addrs: Vec<SocketAddr> = invite::local_addrs(local_port)
         .into_iter()
         .filter(|(_, kind, _)| kind.is_internet())
         .map(|(a, _, _)| a)
         .collect();
+    if let Some(a) = direct.filter(|a| !reply_addrs.contains(a)) {
+        reply_addrs.push(a);
+    }
 
     // Código de sala (ex.: KX7-92B): o servidor de encontro devolve o convite do transmissor e o avisa
     // para liberar a conexão. O código é conferido contra a identidade recebida, então o servidor não
@@ -765,6 +774,9 @@ async fn connect(
             if let Some(why) = invite::no_path(&inv.addrs, &mine) {
                 bail!("{}", why.viewer_text());
             }
+            if room_notified && inv.addrs.iter().any(|a| invite::kind_of(a.ip()) == Some(invite::AddrKind::PublicV4)) {
+                bail!("{}", crate::i18n::t("A conexão direta não funcionou: a internet de um de vocês não permite. Peça para quem transmite ligar o UPnP no modem e começar a transmissão de novo, ou usem o Tailscale (gratuito)."));
+            }
             let detail = last_err.map(|e| format!(" ({e:#})")).unwrap_or_default();
             bail!(
                 "{}", crate::tr!("tempo de conexão esgotado{detail}. Verifique se a transmissão está ativa e se há um caminho de rede \
@@ -835,23 +847,40 @@ async fn connect(
     Ok(Joined { ep, conn, first, ctl, room_code, via })
 }
 
+/// Entrada do player com um buffer mínimo: o vídeo que espera fica na nossa fila (sync::Feed), que sabe
+/// pular o atraso, e não escondido dentro do pipe (o normal guarda 64 KB, até 0,2 s de vídeo).
+fn small_pipe() -> Result<(Stdio, tokio::fs::File)> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::{Foundation::HANDLE, System::Pipes::CreatePipe};
+    let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
+    // SAFETY: CreatePipe devolve dois identificadores novos, que passam a ser só nossos.
+    unsafe {
+        CreatePipe(&mut r, &mut w, None, 4096)?;
+        let (r, w) = (OwnedHandle::from_raw_handle(r.0), OwnedHandle::from_raw_handle(w.0));
+        Ok((Stdio::from(r), tokio::fs::File::from_std(w.into())))
+    }
+}
+
 /// Inicia a janela do vídeo (mpv) e a ponte de controle (volume, estatísticas, chat).
 fn start_player(o: &ViewOpts, via: &str) -> Result<Player> {
     let pipe = format!(r"\\.\pipe\gamestream-mpv-{}", std::process::id());
     let mpv = find_mpv(o.mpv.clone());
-    let mut child = Command::new(&mpv)
+    let (input, stdin) = small_pipe()?;
+    let child = Command::new(&mpv)
         .args(mpv_args("viewer", &format!("GameStream - {via}"), Some(&pipe)))
-        .stdin(Stdio::piped())
+        .stdin(input)
         .kill_on_drop(true)
         .spawn()
         .with_context(|| crate::tr!("player não encontrado ({}). O mpv.exe deve estar na mesma pasta do gamestream.exe", "player not found ({}). mpv.exe must be in the same folder as gamestream.exe", mpv.display()))?;
-    let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().context("stdin do player")?));
+    let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
+    let clock = Arc::new(Mutex::new(sync::PlayerClock::default()));
     let (osd_tx, osd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let closed = Arc::new(tokio::sync::Notify::new());
     let on_close = closed.clone();
-    let ipc = tokio::spawn(async move { mpv_control(&pipe, osd_rx, ev_tx, on_close).await });
-    Ok(Player { child, stdin, osd_tx, ev_rx, ipc, closed })
+    let shown = clock.clone();
+    let ipc = tokio::spawn(async move { mpv_control(&pipe, osd_rx, ev_tx, on_close, shown).await });
+    Ok(Player { child, stdin, clock, osd_tx, ev_rx, ipc, closed })
 }
 
 async fn session(
@@ -928,6 +957,7 @@ async fn run_session(
     let audio_n = Arc::new(AtomicU64::new(0));
     // Maior espera (ms) por vídeo da rede e maior demora do player para aceitar, no último segundo.
     let (wait_ms, player_ms) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let skipped = Arc::new(AtomicU64::new(0));
     let mut worst = Worst::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -936,7 +966,11 @@ async fn run_session(
     let mut pending_first = Some(first);
     let mut have_video = false;
     let connected_at = std::time::Instant::now();
-    state::view(|s| s.host_version = None);
+    state::view(|s| {
+        s.host_version = None;
+        s.stats.host_lag = None;
+    });
+    audio::set_sound_target(None);
     crate::clip::connected(room_code.clone());
 
     // Canal de controle: leitura numa tarefa (para não perder mensagens no select), escrita aqui.
@@ -1222,9 +1256,19 @@ async fn run_session(
                             loss: s.loss,
                         }, crate::logfile::clock());
                     }
+                    // O som espera o que a imagem demora (captura e compressão lá, player e tela aqui).
+                    let screen = p.clock.lock().unwrap().lag(std::time::Instant::now());
+                    let sound = screen.map(|ms| sync::sound_target(s.host_lag, ms, s.fps));
+                    audio::set_sound_target(sound);
                     if log_tick % 60 == 0 {
+                        let sync = screen.zip(sound).map(|(img, want)| format!(
+                            " | sincronia: imagem {img:.0} ms (transmissor {}), som {} de {want:.0} ms, {} quadro(s) pulado(s)",
+                            s.host_lag.map_or("sem medida".into(), |l| format!("{l:+} ms")),
+                            audio::sound_now(),
+                            skipped.swap(0, Ordering::Relaxed),
+                        )).unwrap_or_default();
                         crate::logfile::write(&format!(
-                            "[resumo] ping {} ms, {} FPS, perda {:.1}%, {:.1} Mbps (alvo {} Mbps){}{}",
+                            "[resumo] ping {} ms, {} FPS, perda {:.1}%, {:.1} Mbps (alvo {} Mbps){}{}{sync}",
                             ping,
                             ((f - last_frames) as f64 / dt).round(),
                             s.loss,
@@ -1257,23 +1301,54 @@ async fn run_session(
                     break End::Lost(anyhow!(crate::i18n::t("o transmissor enviou dois fluxos de vídeo")));
                 }
                 have_video = true;
-                let (frames, bytes, stdin) = (frames.clone(), bytes.clone(), p.stdin.clone());
-                let (wait_ms, player_ms) = (wait_ms.clone(), player_ms.clone());
+                let (frames, bytes, stdin, clock) = (frames.clone(), bytes.clone(), p.stdin.clone(), p.clock.clone());
+                let (wait_ms, player_ms, skipped) = (wait_ms.clone(), player_ms.clone(), skipped.clone());
                 tasks.spawn(async move {
-                    let mut pipe_in = stdin.lock().await;
-                    let mut buf = Vec::new();
-                    let mut t = std::time::Instant::now();
-                    while net::read_msg(&mut st, &mut buf).await? {
-                        wait_ms.fetch_max(t.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        frames.fetch_add(count_frames(&buf), Ordering::Relaxed);
-                        bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
-                        crate::clip::video(&buf);
-                        t = std::time::Instant::now();
-                        pipe_in.write_all(&buf).await?;
-                        player_ms.fetch_max(t.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        t = std::time::Instant::now();
+                    // Rede e player separados: um player parado não segura a leitura, e a fila sabe pular o atraso.
+                    let (feed, news) = (Mutex::new(sync::Feed::default()), tokio::sync::Notify::new());
+                    let read = async {
+                        let mut buf = Vec::new();
+                        let mut count = sync::FrameCounter::default();
+                        let mut t = std::time::Instant::now();
+                        while net::read_msg(&mut st, &mut buf).await? {
+                            let now = std::time::Instant::now();
+                            wait_ms.fetch_max((now - t).as_millis() as u64, Ordering::Relaxed);
+                            t = now;
+                            frames.fetch_add(count.count(&buf), Ordering::Relaxed);
+                            bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                            crate::clip::video(&buf);
+                            let mut f = feed.lock().unwrap();
+                            let key = crate::host::find_vps(&buf);
+                            f.push(std::mem::take(&mut buf), key, now);
+                            skipped.fetch_add(f.take_skipped(), Ordering::Relaxed);
+                            drop(f);
+                            news.notify_one();
+                        }
+                        Err(anyhow!(crate::i18n::t("o vídeo parou de chegar")))
+                    };
+                    let write = async {
+                        let mut pipe_in = stdin.lock().await;
+                        loop {
+                            let next = feed.lock().unwrap().pop();
+                            let Some((at, data)) = next else {
+                                news.notified().await;
+                                continue;
+                            };
+                            let t = std::time::Instant::now();
+                            clock.lock().unwrap().wrote(&data, at);
+                            pipe_in.write_all(&data).await?;
+                            pipe_in.flush().await?;
+                            let took = t.elapsed();
+                            clock.lock().unwrap().accepted(took);
+                            player_ms.fetch_max(took.as_millis() as u64, Ordering::Relaxed);
+                        }
+                        #[allow(unreachable_code)]
+                        anyhow::Ok(())
+                    };
+                    tokio::select! {
+                        r = read => r,
+                        r = write => r,
                     }
-                    Err(anyhow!(crate::i18n::t("o vídeo parou de chegar")))
                 });
             }
             net::STREAM_CAM => {
@@ -1290,11 +1365,13 @@ async fn run_session(
                         let mut loss = None;
                         let mut target = None;
                         let mut pause = None;
+                        let mut lag = None;
                         for kv in l.split(';') {
                             match kv.split_once('=') {
                                 Some(("loss", v)) => loss = v.parse::<f64>().ok(),
                                 Some(("target", v)) => target = v.parse::<u32>().ok(),
                                 Some(("pause", v)) => pause = v.parse::<u32>().ok(),
+                                Some(("lag", v)) => lag = v.parse::<i32>().ok(),
                                 _ => {}
                             }
                         }
@@ -1302,6 +1379,7 @@ async fn run_session(
                             if let Some(x) = loss { v.stats.loss = x; }
                             if let Some(x) = target { v.stats.target = x; }
                             if let Some(x) = pause { v.stats.host_pause = x; }
+                            if lag.is_some() { v.stats.host_lag = lag; }
                         });
                     }
                     anyhow::Ok(())
@@ -1432,23 +1510,9 @@ impl Worst {
     }
 }
 
-/// Conta frames num pedaço de HEVC: cada NAL de vídeo com first_slice_segment_in_pic_flag começa um frame.
-fn count_frames(b: &[u8]) -> u64 {
-    let mut n = 0;
-    let mut i = 0;
-    while i + 5 < b.len() {
-        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
-            let t = (b[i + 3] >> 1) & 0x3f;
-            if t < 32 && b[i + 5] & 0x80 != 0 {
-                n += 1;
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    n
-}
+/// Identificam as respostas do mpv às nossas perguntas.
+const ASK_TIME: u64 = 71;
+const ASK_FPS: u64 = 72;
 
 /// Sincroniza volume/mudo/janela entre o app e o painel dentro do mpv (IPC, JSON por linha).
 /// Nunca termina enquanto funcionar; se o pipe falhar, fica parado sem derrubar a conexão.
@@ -1457,6 +1521,7 @@ async fn mpv_control(
     mut osd_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
     ev_tx: tokio::sync::mpsc::UnboundedSender<OverlayEv>,
     closed: Arc<tokio::sync::Notify>,
+    clock: Arc<Mutex<sync::PlayerClock>>,
 ) {
     let client = {
         let mut tries = 0;
@@ -1484,8 +1549,15 @@ async fn mpv_control(
         let synced = synced.clone();
         tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(rd).lines();
+            let mut fps = 25.0; // o player numera os quadros como se fossem 25 por segundo
             while let Ok(Some(line)) = lines.next_line().await {
+                let now = std::time::Instant::now();
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                match (v["request_id"].as_u64(), v["data"].as_f64()) {
+                    (Some(ASK_FPS), Some(f)) if f > 0.0 => fps = f,
+                    (Some(ASK_TIME), Some(t)) if t >= 0.0 => clock.lock().unwrap().shown((t * fps).round() as u64, now),
+                    _ => {}
+                }
                 if let Some(ev) = overlay_event(&v) {
                     if matches!(ev, OverlayEv::Close) {
                         closed.notify_one();
@@ -1531,7 +1603,17 @@ async fn mpv_control(
     // Escritor: mudanças feitas no app → mpv.
     let mut last_stats = String::new();
     let mut theme = String::new();
+    let mut round = 0u32;
     loop {
+        // Qual quadro está na tela agora? (20 vezes por segundo, para medir o atraso da imagem)
+        let mut ask = format!("{{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":{ASK_TIME}}}\n");
+        if round % 40 == 0 {
+            ask += &format!("{{\"command\":[\"get_property\",\"container-fps\"],\"request_id\":{ASK_FPS}}}\n");
+        }
+        round = round.wrapping_add(1);
+        if wr.write_all(ask.as_bytes()).await.is_err() {
+            return std::future::pending().await;
+        }
         if let Some(cmd) = theme_cmd(&mut theme) {
             if wr.write_all(format!("{cmd}\n").as_bytes()).await.is_err() {
                 return std::future::pending().await;

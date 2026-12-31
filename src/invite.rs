@@ -92,6 +92,9 @@ fn is_cgnat(v4: Ipv4Addr) -> bool {
 pub enum AddrKind {
     PublicV4,
     PublicV6,
+    /// IPv4 público descoberto pelo próprio socket (src/stun.rs), sem porta aberta: funciona quando os dois
+    /// lados mandam pacotes ao mesmo tempo, o que o servidor de salas combina.
+    Direct,
     Vpn,
     Lan,
 }
@@ -133,9 +136,14 @@ pub fn local_addrs(port: u16) -> Vec<(SocketAddr, AddrKind, String)> {
 
 pub type Addr = (SocketAddr, AddrKind, String);
 
-/// Endereços do convite: o do roteador (UPnP), se houver, e os deste PC, do melhor para o pior.
-pub fn collect(router: Option<&Addr>, local: Vec<Addr>) -> Vec<Addr> {
-    let mut out: Vec<Addr> = router.cloned().into_iter().collect();
+/// Endereços do convite: os do roteador (UPnP e conexão direta), se houver, e os deste PC, do melhor para o pior.
+pub fn collect<'a>(router: impl IntoIterator<Item = &'a Addr>, local: Vec<Addr>) -> Vec<Addr> {
+    let mut out: Vec<Addr> = Vec::new();
+    for a in router {
+        if !out.iter().any(|x| x.0 == a.0) {
+            out.push(a.clone());
+        }
+    }
     let mut v6 = 0;
     for a in local {
         if a.1 == AddrKind::PublicV6 {
@@ -157,10 +165,16 @@ pub fn same_addrs(a: &[Addr], b: &[Addr]) -> bool {
     a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| y.0 == x.0))
 }
 
-/// Quem consegue chegar: 0 = todos, 1 = só com IPv6, 2 = só pela VPN, 3 = só na rede local.
+/// Endereço da conexão direta para o convite. Nada se o roteador muda de porta a cada destino.
+pub fn direct_addr(m: &crate::stun::Mapped) -> Option<Addr> {
+    let a = m.addr.filter(|_| !m.varies)?;
+    Some((a.into(), AddrKind::Direct, crate::i18n::t("IPv4 direto (sem abrir porta no roteador)").into()))
+}
+
+/// Quem consegue chegar: 0 = todos (ou quase todos, pela conexão direta), 1 = só com IPv6, 2 = só pela VPN, 3 = só na rede local.
 pub fn reach_level(addrs: &[Addr]) -> u8 {
     let has = |k: AddrKind| addrs.iter().any(|(_, kind, _)| *kind == k);
-    if has(AddrKind::PublicV4) {
+    if has(AddrKind::PublicV4) || has(AddrKind::Direct) {
         0
     } else if has(AddrKind::PublicV6) {
         1
@@ -321,6 +335,12 @@ mod tests {
         let router = (a("189.1.2.3:9000"), AddrKind::PublicV4, "upnp".to_string());
         let r = collect(Some(&router), vec![lan, vpn]);
         assert_eq!((r.len(), r[0].1, reach_level(&r)), (3, AddrKind::PublicV4, 0));
+        // Conexão direta: conta como acessível; com o mesmo endereço do UPnP não se repete.
+        let found = |s: &str, varies| crate::stun::Mapped { addr: Some(s.parse().unwrap()), varies };
+        let direct = direct_addr(&found("189.1.2.3:9000", false)).unwrap();
+        assert_eq!(reach_level(&collect([&direct], vec![])), 0);
+        assert_eq!(collect([&router, &direct], vec![]).len(), 1);
+        assert_eq!(direct_addr(&found("189.1.2.3:50111", true)), None);
     }
 
     #[test]

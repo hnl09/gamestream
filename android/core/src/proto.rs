@@ -13,6 +13,8 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 
+use crate::stun::StunSocket;
+
 pub const PROTOCOL: u32 = 1;
 pub const DEFAULT_PORT: u16 = 9000;
 pub const STREAM_VIDEO: u8 = 1;
@@ -113,7 +115,7 @@ fn transport() -> Arc<TransportConfig> {
 }
 
 /// Socket UDP dual-stack (IPv6 + IPv4), ou só IPv4.
-pub fn client_bind() -> Result<Endpoint> {
+pub fn client_bind() -> Result<(Endpoint, Arc<StunSocket>)> {
     let v6 = || -> std::io::Result<std::net::UdpSocket> {
         let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         s.set_only_v6(false)?;
@@ -125,7 +127,9 @@ pub fn client_bind() -> Result<Endpoint> {
         Err(_) => std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?,
     };
     sock.set_nonblocking(true)?;
-    Ok(Endpoint::new(EndpointConfig::default(), None, sock, Arc::new(quinn::TokioRuntime))?)
+    let rt = Arc::new(quinn::TokioRuntime);
+    let sock = StunSocket::new(sock, &*rt)?;
+    Ok((Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, sock.clone(), rt)?, sock))
 }
 
 /// IPv4 em um socket IPv6 dual-stack precisa do formato ::ffff:a.b.c.d.

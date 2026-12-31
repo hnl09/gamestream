@@ -171,6 +171,8 @@ pub struct ViewStats {
     pub target: u32,
     /// Maior pausa (ms) entre quadros no encoder do transmissor, no último segundo.
     pub host_pause: u32,
+    /// Quanto a imagem sai do transmissor depois do som (ms). None = versão antiga.
+    pub host_lag: Option<i32>,
     /// Nível do áudio recebido (dBFS) no último segundo; None = nenhum pacote de áudio chegou.
     pub audio_db: Option<f32>,
 }

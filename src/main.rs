@@ -25,6 +25,8 @@ mod settings;
 mod sounds;
 mod sources;
 mod state;
+mod stun;
+mod sync;
 mod tray;
 mod updater;
 mod viewer;

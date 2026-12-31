@@ -359,6 +359,13 @@ pub fn start_capture(
     Ok((CapturePipeline { stop, main, _streams: streams }, MIX_RATE, MIX_CH))
 }
 
+/// Quanto som está esperando no buffer de quem transmite (décimos de ms; 0 = sem medida).
+static CAPTURE_QUEUE: AtomicU32 = AtomicU32::new(0);
+
+pub fn capture_queue_ms() -> Option<f32> {
+    Some(CAPTURE_QUEUE.load(Ordering::Relaxed)).filter(|v| *v > 0).map(|v| v as f32 / 10.0)
+}
+
 /// Soma as fontes num relógio próprio (10 ms por pacote). Cada fonte só entra depois de juntar
 /// 40 ms (buffer de jitter), e volta a esperar se esvaziar.
 fn mixer(sources: Vec<(Queue, f32)>, tx: broadcast::Sender<Bytes>, stop: Arc<AtomicBool>, mut opus: Option<opus::Encoder>) {
@@ -370,6 +377,8 @@ fn mixer(sources: Vec<(Queue, f32)>, tx: broadcast::Sender<Bytes>, stop: Arc<Ato
     let mut produced: u64 = 0;
     let mut primed = vec![false; sources.len()];
     let mut mix = vec![0f32; samples];
+    let mut waiting = crate::sync::Avg::default();
+    CAPTURE_QUEUE.store(0, Ordering::Relaxed);
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(4));
         let due = (start.elapsed().as_secs_f64() * MIX_RATE as f64) as u64;
@@ -382,6 +391,10 @@ fn mixer(sources: Vec<(Queue, f32)>, tx: broadcast::Sender<Bytes>, stop: Arc<Ato
                         continue;
                     }
                     primed[k] = true;
+                }
+                if k == 0 {
+                    waiting.add(q.len() as f32 * 1000.0 / (MIX_RATE as f32 * MIX_CH as f32), 0.02);
+                    CAPTURE_QUEUE.store((waiting.get().unwrap_or(0.0) * 10.0) as u32, Ordering::Relaxed);
                 }
                 for s in mix.iter_mut() {
                     match q.pop_front() {
@@ -426,15 +439,64 @@ fn mixer(sources: Vec<(Queue, f32)>, tx: broadcast::Sender<Bytes>, stop: Arc<Ato
     }
 }
 
-/// Reprodutor com buffer de jitter pequeno (~40 ms) que descarta excesso para não acumular atraso.
+/// Quanto o som deve levar de quando chega até sair na caixa (ms; 0 = sem medida, buffer mínimo).
+static SOUND_TARGET: AtomicU32 = AtomicU32::new(0);
+/// Quanto está levando (ms).
+static SOUND_NOW: AtomicU32 = AtomicU32::new(0);
+/// Buffer mínimo: absorve a variação da rede.
+const MIN_BUFFER_MS: f32 = 40.0;
+/// Depois do nosso buffer, o som ainda espera no do Windows (medido: dois blocos de 10 ms e um pouco).
+const DEVICE_MS: f32 = 25.0;
+
+/// Casa o som com a imagem (sync.rs). `None` = sem medida.
+pub fn set_sound_target(ms: Option<f32>) {
+    SOUND_TARGET.store(ms.map_or(0, |v| v.max(1.0) as u32), Ordering::Relaxed);
+}
+
+pub fn sound_now() -> u32 {
+    SOUND_NOW.load(Ordering::Relaxed)
+}
+
+/// Reprodutor com buffer de jitter pequeno (~40 ms, ou o que faltar para casar com a imagem) que descarta
+/// excesso para não acumular atraso.
 pub struct Player {
     queue: Arc<Mutex<VecDeque<f32>>>,
     in_ch: usize,
     out_ch: usize,
+    out_rate: u32,
     step: f64,
+    /// Posição da próxima amostra, contada a partir de `last` (o último quadro do pacote anterior).
     pos: f64,
+    last: Vec<f32>,
+    pace: Pace,
     scratch: Vec<f32>,
     _handle: AudioHandle,
+}
+
+/// Leva o buffer até o alvo sem estalo: correções pequenas mudam a velocidade em 1% (ninguém percebe);
+/// só uma diferença grande é acertada de uma vez.
+#[derive(Default)]
+struct Pace {
+    avg: crate::sync::Avg,
+    moving: bool,
+    since_jump: u32,
+}
+
+impl Pace {
+    /// `have` = ms no buffer agora; `want` = alvo. Devolve (velocidade, ms para pular de uma vez).
+    fn step(&mut self, have: f32, want: f32) -> (f64, f32) {
+        self.avg.add(have, 0.03);
+        self.since_jump = self.since_jump.saturating_add(1);
+        let err = want - self.avg.get().unwrap_or(have); // falta (+) ou sobra (-) som no buffer
+        if err.abs() > 80.0 && self.since_jump > 100 {
+            *self = Pace::default();
+            self.avg.add(have + err, 1.0);
+            return (1.0, err);
+        }
+        self.moving = err.abs() > if self.moving { 2.0 } else { 8.0 };
+        // Falta som: toca mais devagar (gera mais amostras).
+        (if !self.moving { 1.0 } else if err > 0.0 { 0.99 } else { 1.01 }, 0.0)
+    }
 }
 
 pub fn start_player(in_rate: u32, in_ch: u16, device: Option<String>) -> Result<Player> {
@@ -458,50 +520,60 @@ pub fn start_player(in_rate: u32, in_ch: u16, device: Option<String>) -> Result<
         queue,
         in_ch: in_ch.max(1) as usize,
         out_ch: out_ch as usize,
+        out_rate,
         step: in_rate as f64 / out_rate as f64,
-        pos: 0.0,
+        pos: 1.0,
+        last: vec![0.0; in_ch.max(1) as usize],
+        pace: Pace::default(),
         scratch: Vec::new(),
         _handle: handle,
     })
 }
 
 impl Player {
-    /// Recebe PCM i16 LE intercalado do host; adapta taxa (vizinho mais próximo) e nº de canais.
-    /// Recebe amostras f32 intercaladas (áudio Opus já decodificado).
+    /// Recebe PCM i16 LE intercalado do host.
+    pub fn push(&mut self, pcm: &[u8]) {
+        let f: Vec<f32> = pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        self.push_f32(&f);
+    }
+
+    /// Recebe amostras f32 intercaladas; adapta taxa e nº de canais e mantém o buffer no alvo.
     pub fn push_f32(&mut self, pcm: &[f32]) {
         let frames = pcm.len() / self.in_ch;
         if frames == 0 {
             return;
         }
-        self.scratch.clear();
-        while self.pos < frames as f64 {
-            let i = self.pos as usize;
-            for c in 0..self.out_ch {
-                self.scratch.push(pcm[i * self.in_ch + c.min(self.in_ch - 1)]);
-            }
-            self.pos += self.step;
-        }
-        self.pos -= frames as f64;
-        self.queue.lock().unwrap().extend(self.scratch.iter().copied());
-    }
-
-    pub fn push(&mut self, pcm: &[u8]) {
-        let frames = pcm.len() / 2 / self.in_ch;
-        if frames == 0 {
-            return;
+        let per_ms = self.out_rate as f32 * self.out_ch as f32 / 1000.0;
+        let have = self.queue.lock().unwrap().len() as f32 / per_ms;
+        let target = SOUND_TARGET.load(Ordering::Relaxed);
+        let (speed, jump) = if target > 0 { self.pace.step(have, (target as f32 - DEVICE_MS).max(MIN_BUFFER_MS)) } else { (1.0, 0.0) };
+        SOUND_NOW.store((self.pace.avg.get().unwrap_or(have) + DEVICE_MS) as u32, Ordering::Relaxed);
+        let step = self.step * speed;
+        if step == 1.0 {
+            self.pos = self.pos.round(); // sem ajuste em curso: amostras exatas
         }
         self.scratch.clear();
-        while self.pos < frames as f64 {
-            let i = self.pos as usize;
+        if jump > 0.0 {
+            self.scratch.resize((jump / 1000.0 * self.out_rate as f32) as usize * self.out_ch, 0.0);
+        }
+        let at = |i: usize, c: usize| if i == 0 { self.last[c] } else { pcm[(i - 1) * self.in_ch + c] };
+        while self.pos <= frames as f64 {
+            let (i, frac) = (self.pos as usize, self.pos.fract() as f32);
             for c in 0..self.out_ch {
-                let src = i * self.in_ch + c.min(self.in_ch - 1);
-                let s = i16::from_le_bytes([pcm[src * 2], pcm[src * 2 + 1]]);
-                self.scratch.push(s as f32 / 32768.0);
+                let c = c.min(self.in_ch - 1);
+                let a = at(i, c);
+                self.scratch.push(if frac == 0.0 { a } else { a + (at((i + 1).min(frames), c) - a) * frac });
             }
-            self.pos += self.step;
+            self.pos += step;
         }
         self.pos -= frames as f64;
-        self.queue.lock().unwrap().extend(self.scratch.iter().copied());
+        self.last.copy_from_slice(&pcm[(frames - 1) * self.in_ch..frames * self.in_ch]);
+        let mut q = self.queue.lock().unwrap();
+        if jump < 0.0 {
+            let n = ((-jump / 1000.0 * self.out_rate as f32) as usize * self.out_ch).min(q.len());
+            q.drain(..n);
+        }
+        q.extend(self.scratch.iter().copied());
     }
 }
 
@@ -513,10 +585,12 @@ where
     let mut priming = true;
     Ok(dev.build_output_stream(
         cfg,
-        move |out: &mut [T], _| {
+        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
             let mut q = q.lock().unwrap();
-            let prime = per_ms * 40; // espera 40 ms de áudio antes de tocar
-            let max = per_ms * 150; // acima disso, descarta (não acumula atraso)
+            // Espera juntar o buffer mínimo (ou o que falta para casar com a imagem) antes de tocar.
+            let want = (SOUND_TARGET.load(Ordering::Relaxed) as f32 - DEVICE_MS).max(MIN_BUFFER_MS) as usize;
+            let prime = per_ms * want;
+            let max = per_ms * (want + 110); // acima disso, descarta (não acumula atraso)
             if q.len() > max {
                 let drop = q.len() - prime;
                 q.drain(..drop);
@@ -540,4 +614,36 @@ where
         |e| crate::state::log(crate::tr!("[áudio] erro na reprodução: {e}", "[audio] playback error: {e}")),
         None,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pace;
+
+    /// Simula o buffer: entra 10 ms por pacote (esticado pela velocidade) e saem 10 ms.
+    fn run(p: &mut Pace, mut have: f32, want: f32, packets: usize) -> (f32, usize) {
+        let mut jumps = 0;
+        for i in 0..packets {
+            let (speed, jump) = p.step(have + if i % 2 == 0 { 5.0 } else { -5.0 }, want);
+            jumps += (jump != 0.0) as usize;
+            have += jump + 10.0 / speed as f32 - 10.0;
+        }
+        (have, jumps)
+    }
+
+    #[test]
+    fn sound_follows_the_picture() {
+        // Diferença pequena: acerta aos poucos, sem pulo, e fica lá.
+        let mut p = Pace::default();
+        let (have, jumps) = run(&mut p, 45.0, 95.0, 1500);
+        assert!((have - 95.0).abs() < 6.0 && jumps == 0, "{have} {jumps}");
+        let (have, jumps) = run(&mut p, have, 60.0, 1500);
+        assert!((have - 60.0).abs() < 6.0 && jumps == 0, "{have} {jumps}");
+        // Diferença grande: um pulo só.
+        let (have, jumps) = run(&mut p, have, 400.0, 1500);
+        assert!((have - 400.0).abs() < 9.0 && jumps == 1, "{have} {jumps}");
+        // Já no lugar: não mexe na velocidade.
+        let mut p = Pace::default();
+        assert!((0..300).all(|i| p.step(60.0 + (i % 3) as f32, 62.0) == (1.0, 0.0)));
+    }
 }

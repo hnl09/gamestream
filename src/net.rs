@@ -15,6 +15,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 
+use crate::stun::StunSocket;
+
 pub const DEFAULT_PORT: u16 = 9000;
 pub const STREAM_VIDEO: u8 = 1;
 pub const STREAM_AUDIO: u8 = 2;
@@ -87,36 +89,32 @@ fn bind_dual(port: u16) -> Result<std::net::UdpSocket> {
     Ok(sock)
 }
 
-/// Endpoint do transmissor e uma cópia do mesmo socket UDP, usada para "hole punching":
+/// Endpoint do QUIC e o socket dele, que também descobre o endereço público (src/stun.rs).
+fn endpoint(sock: std::net::UdpSocket, server: Option<ServerConfig>) -> Result<(Endpoint, Arc<StunSocket>)> {
+    let rt = Arc::new(quinn::TokioRuntime);
+    let sock = StunSocket::new(sock, &*rt)?;
+    let ep = Endpoint::new_with_abstract_socket(EndpointConfig::default(), server, sock.clone(), rt)?;
+    Ok((ep, sock))
+}
+
+/// Endpoint do transmissor e o socket UDP dele, usado também para "hole punching":
 /// enviar pacotes a partir da porta do servidor abre o firewall/NAT do transmissor para o espectador.
-pub fn server_endpoint(port: u16, id: &Identity) -> Result<(Endpoint, std::net::UdpSocket)> {
+pub fn server_endpoint(port: u16, id: &Identity) -> Result<(Endpoint, Arc<StunSocket>)> {
     let mut cfg = ServerConfig::with_single_cert(
         vec![CertificateDer::from(id.cert.clone())],
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key.clone())),
     )?;
     cfg.transport_config(transport());
-    let sock = bind_dual(port)?;
-    let punch = sock.try_clone()?;
-    let ep = Endpoint::new(EndpointConfig::default(), Some(cfg), sock, Arc::new(quinn::TokioRuntime))?;
-    Ok((ep, punch))
+    endpoint(bind_dual(port)?, Some(cfg))
 }
 
 /// Envia pacotes curtos ao espectador por alguns segundos, a partir da porta do servidor.
 /// Os pacotes não são QUIC válidos (o espectador os descarta); servem só para que o firewall do
 /// transmissor passe a aceitar os pacotes que vêm daquele endereço.
-pub async fn punch(sock: &std::net::UdpSocket, targets: &[SocketAddr]) {
-    let v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
-    let targets: Vec<SocketAddr> = targets
-        .iter()
-        .filter_map(|t| match (v6, t) {
-            (true, SocketAddr::V4(a)) => Some(SocketAddr::new(a.ip().to_ipv6_mapped().into(), a.port())),
-            (false, SocketAddr::V6(_)) => None,
-            _ => Some(*t),
-        })
-        .collect();
+pub async fn punch(sock: &StunSocket, targets: &[SocketAddr]) {
     for _ in 0..100 {
-        for t in &targets {
-            let _ = sock.send_to(b"gamestream-punch", t);
+        for t in targets {
+            let _ = sock.send_to(b"gamestream-punch", *t);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -125,8 +123,8 @@ pub async fn punch(sock: &std::net::UdpSocket, targets: &[SocketAddr]) {
 /// `pin` = impressão digital esperada do host (vem do convite). Sem pin, aceita qualquer host.
 /// Socket do espectador sem configuração de segurança (a porta local é necessária antes de
 /// conhecer a identidade do transmissor, quando se entra por código de sala).
-pub fn client_bind() -> Result<Endpoint> {
-    Ok(Endpoint::new(EndpointConfig::default(), None, bind_dual(0)?, Arc::new(quinn::TokioRuntime))?)
+pub fn client_bind() -> Result<(Endpoint, Arc<StunSocket>)> {
+    endpoint(bind_dual(0)?, None)
 }
 
 pub fn client_config(pin: Option<[u8; 32]>) -> Result<ClientConfig> {

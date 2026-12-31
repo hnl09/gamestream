@@ -70,9 +70,13 @@ struct Joined {
 
 async fn connect(o: &Opts, s: &Shared, token: Option<&str>, reconnecting: bool) -> Result<Joined, End> {
     let lost = |e: anyhow::Error| End::Lost(e);
-    let mut ep = proto::client_bind().map_err(lost)?;
+    let (mut ep, sock) = proto::client_bind().map_err(lost)?;
     let port = ep.local_addr().map_err(|e| lost(e.into()))?.port();
-    let reply = proto::reply_addrs(port);
+    let mut reply = proto::reply_addrs(port);
+    // Endereço público deste socket, para a conexão direta (sem porta aberta em nenhum dos lados).
+    if let Some(a) = sock.discover(Duration::from_millis(800)).await.addr.map(std::net::SocketAddr::from).filter(|a| !reply.contains(a)) {
+        reply.push(a);
+    }
 
     let inv = if let Some(code) = proto::parse_code(&o.target) {
         s.status(format!("Procurando a sala {}...", proto::display(&code)));
@@ -400,5 +404,34 @@ pub async fn run(o: Opts, s: Arc<Shared>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "nat-test"))]
+mod tests {
+    use super::*;
+
+    /// Assiste de verdade, atrás de um roteador simulado, à sala em GAMESTREAM_TEST_CODE (rodar com --ignored).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn watches_through_a_simulated_router() {
+        let s = Shared::new();
+        let o = Opts {
+            target: std::env::var("GAMESTREAM_TEST_CODE").unwrap(),
+            password: String::new(),
+            nick: "Celular".into(),
+            data_dir: std::env::temp_dir().display().to_string(),
+        };
+        let task = tokio::spawn(run(o, s.clone()));
+        let t = Instant::now();
+        while !s.has_video() && t.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let ok = s.has_video();
+        println!("primeiro quadro em {:.1} s", t.elapsed().as_secs_f32());
+        s.stop.store(true, Ordering::Relaxed);
+        s.stop_notify.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        assert!(ok, "nenhum quadro chegou");
     }
 }

@@ -1,10 +1,14 @@
 [package]
 name = "gamestream"
-version = "0.9.29"
+version = "0.9.30"
 edition = "2021"
 description = "Transmissão de vídeo e áudio com baixa latência para Windows (HEVC acelerado por GPU + QUIC)"
 license = "MIT"
 repository = "https://github.com/hnl09/gamestream"
+
+[features]
+# Teste da conexão direta com um roteador simulado (src/stun.rs). Nunca vai nas versões publicadas.
+nat-test = []
 
 [dependencies]
 anyhow = "1"
@@ -48,6 +52,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
+    "Win32_System_Pipes",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
